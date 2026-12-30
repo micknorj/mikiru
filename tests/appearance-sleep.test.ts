@@ -1,66 +1,79 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { sleepInterval, sleepState } from '../src/client/sleep.ts';
-import { runInNewContext } from 'node:vm';
-import { Appearance, APPEARANCE_KEY } from '../src/client/appearance.ts';
-import { Settings } from '../src/client/settings.ts';
+import { readFile, access } from 'node:fs/promises';
+import { sleepInterval, sleepState, sleepStatusMessage } from '../src/frontend/sleep.ts';
+import { moodGlowFromState } from '../src/shared/mood-tint.ts';
+import { initialMood } from '../src/shared/state.ts';
+import { now } from './fixtures.ts';
 
-test('saved/System appearance resolves in the head before application or stylesheet loading', async () => {
+test('intimate-evening baseline promoted, Caveat removed, monospace strictly on Mikiru, zero canvas/sandbox, and zero composer glow', async () => {
   const html = await readFile('index.html', 'utf8');
-  const script = html.match(/<script data-appearance-init>([\s\S]*?)<\/script>/)![1]!;
-  assert.ok(html.indexOf('data-appearance-init') < html.indexOf('type="module"'));
-  assert.match(html, /html\[data-appearance="dark"\]/);
-  for (const [saved, dark, expected] of [[null,false,'light'],[null,true,'dark'],['dark',false,'dark'],['light',true,'light'],['system',true,'dark'],['invalid',false,'light']] as const) {
-    const dataset: Record<string,string> = {}; const meta = { content:'' };
-    runInNewContext(script, { localStorage:{getItem:(key:string)=>{assert.equal(key,APPEARANCE_KEY);return saved;}}, matchMedia:()=>({matches:dark}), document:{documentElement:{dataset},querySelector:()=>meta} });
-    assert.equal(dataset.appearance,expected); assert.equal(meta.content,expected==='dark'?'#000000':'#ffe0e0');
-  }
-  const dataset: Record<string,string> = {};
-  runInNewContext(script,{localStorage:{getItem:()=>{throw new Error();}},matchMedia:()=>({matches:true}),document:{documentElement:{dataset},querySelector:()=>({})}});
-  assert.equal(dataset.appearance,'dark','unavailable storage still follows System before paint');
+  const css = await readFile('src/frontend/style.css', 'utf8');
+  const baseCss = await readFile('src/frontend/styles/base.css', 'utf8');
+  const mainTs = await readFile('src/frontend/main.ts', 'utf8');
+
+  assert.doesNotMatch(html, /Caveat|caveat|preload|data-appearance-init|mikiru\.appearance/i);
+  assert.match(html, /theme-color" content="#100e13"/);
+  assert.doesNotMatch(css, /Caveat|Georgia|Times New Roman|appearance-select|blur\(20px\)|\.input-wrap::before|ambience-canvas/i);
+  assert.doesNotMatch(css, /@layer[^;]*sandbox/i);
+  assert.match(css, /--color-ground:\s*#100e13/);
+  assert.match(css, /\.brand\s*\{\s*font-family:\s*var\(--font-mono\)/);
+  assert.match(css, /\.ambience-mesh-a/);
+  assert.match(css, /\.ambience-mood-wrap/);
+  assert.match(css, /animation-play-state:\s*paused/);
+  assert.doesNotMatch(mainTs, /prototypes|background-engine/i);
+  assert.match(baseCss, /dialog\.about/);
+  assert.match(baseCss, /dialog::backdrop/);
+  await assert.rejects(access('assets/fonts/caveat-regular.woff2'));
+  await assert.rejects(access('assets/public/licenses/caveat-ofl.txt'));
+  await assert.rejects(access('src/frontend/background-engine.ts'));
+  await assert.rejects(access('src/frontend/prototypes'));
+  await assert.rejects(access('src/frontend/modal.ts'));
+  await assert.rejects(access('scripts/wrangler-local-env.mjs'));
 });
 
-test('appearance has no clock-dependent switching; orientation alone selects layout', async () => {
-  const css = await readFile('src/client/style.css', 'utf8');
-  const main = await readFile('src/client/main.ts', 'utf8');
-  assert.doesNotMatch(css, /data-phase|transition-atmosphere|layout-mode|@media \((?:max|min)-(?:width|height):/);
-  assert.doesNotMatch(main, /startTheme|phaseAt|nextPhaseBoundary/);
-  assert.match(css, /@media \(max-aspect-ratio: 1\/1\)/);
-  for (const color of ['#91533e', '#ffe0e0', '#ffffff', '#000000']) assert.ok(css.includes(color));
-  assert.doesNotMatch(css, /#f6dde1|#eed0d6|#fff7f8|color-ambient|color-input-focus|landing-hook/i);
+test('mood glow stays subtle neutral at baseline and tints cleanly per dominant previous-turn mood channel', () => {
+  const base = initialMood(now);
+  const baselineGlow = moodGlowFromState(base);
+  assert.equal(baselineGlow.tone, 'baseline');
+  assert.ok(baselineGlow.intensity <= 0.45);
+
+  const positiveGlow = moodGlowFromState({ ...base, positive: 55 });
+  assert.equal(positiveGlow.tone, 'positive');
+  assert.ok(positiveGlow.intensity > baselineGlow.intensity && positiveGlow.intensity <= 0.85);
+  assert.notEqual(positiveGlow.stopA, baselineGlow.stopA);
+
+  const irritationGlow = moodGlowFromState({ ...base, irritation: 48 });
+  assert.equal(irritationGlow.tone, 'irritation');
+
+  const sadnessGlow = moodGlowFromState({ ...base, sadness: 35 });
+  assert.equal(sadnessGlow.tone, 'sadness');
+
+  const embarrassmentGlow = moodGlowFromState({ ...base, embarrassment: 40 });
+  assert.equal(embarrassmentGlow.tone, 'embarrassment');
 });
 
-test('Appearance follows live OS changes only in System; overrides persist separately from Scene Detail', () => {
-  const data = new Map<string,string>(); const listeners: (()=>void)[] = []; const modes: string[] = [];
-  const storage = {getItem:(key:string)=>data.get(key)??null,setItem:(key:string,value:string)=>{data.set(key,value);},removeItem:(key:string)=>{data.delete(key);}};
-  const settings = new Settings(storage); settings.setDescriptions(true);
-  const system = {matches:false,addEventListener:(_type:string,listener:unknown)=>{listeners.push(listener as ()=>void);}};
-  const appearance = new Appearance(storage,system,mode=>modes.push(mode));
-  assert.equal(appearance.preference,'system'); assert.equal(appearance.resolved,'light');
-  system.matches=true;listeners.forEach(fn=>fn());assert.equal(modes.at(-1),'dark');
-  appearance.setPreference('light');system.matches=false;listeners.forEach(fn=>fn());system.matches=true;listeners.forEach(fn=>fn());
-  assert.equal(modes.at(-1),'light');assert.equal(data.get(APPEARANCE_KEY),'light');
-  assert.equal(new Appearance(storage,system,()=>{}).resolved,'light');
-  appearance.setPreference('system');assert.equal(data.has(APPEARANCE_KEY),false);assert.equal(appearance.resolved,'dark');
-  assert.equal(settings.descriptions,true);
-  data.set(APPEARANCE_KEY,'dark');appearance.refresh();assert.equal(appearance.preference,'dark','another tab override can be reloaded');
-});
-
-test('Appearance tolerates unavailable/invalid storage and reports failed persistence without affecting other preferences', () => {
-  const system = {matches:true,addEventListener:()=>{}};
-  const bad = new Appearance({getItem:()=>'{invalid',setItem:()=>{throw new Error();},removeItem:()=>{throw new Error();}},system,()=>{});
-  assert.equal(bad.preference,'system');assert.equal(bad.resolved,'dark');
-  assert.equal(bad.setPreference('light'),false);assert.equal(bad.resolved,'light','a failed save still applies the current session choice');
-  assert.equal(bad.setPreference('system'),false);assert.equal(bad.resolved,'dark');
-  const blocked = new Appearance({getItem:()=>{throw new Error();},setItem:()=>{},removeItem:()=>{}},system,()=>{});
-  assert.equal(blocked.preference,'system');
-});
-
-test('sleep jitter and just-woke context remain deterministic independently of appearance', () => {
-  const date = new Date(2026, 9, 5); const interval = sleepInterval('seed', date);
+test('sleep jitter, just-woke context, and 20-minute app-managed awake window behave deterministically', () => {
+  const date = new Date(2026, 9, 5);
+  const interval = sleepInterval('seed', date);
   assert.deepEqual(sleepInterval('seed', date), interval);
   assert.equal(sleepState('seed', interval.start).asleep, true);
-  assert.deepEqual(sleepState('seed', interval.wake), { asleep: false, justWoke: true });
-  assert.equal(sleepState('seed', new Date(2026, 9, 6, 8, 10)).asleep, true);
+  assert.deepEqual(sleepState('seed', interval.wake), { asleep: false, justWoke: true, forcedAwake: false });
+
+  const night = new Date(2026, 9, 6, 2, 0, 0);
+  assert.equal(sleepState('seed', night, null).asleep, true);
+  const awakeUntil = new Date(night.getTime() + 20 * 60_000).toISOString();
+  assert.deepEqual(sleepState('seed', new Date(night.getTime() + 10 * 60_000), awakeUntil), {
+    asleep: false,
+    justWoke: false,
+    forcedAwake: true,
+  });
+  assert.deepEqual(sleepState('seed', new Date(night.getTime() + 20 * 60_000), awakeUntil), {
+    asleep: true,
+    justWoke: false,
+    forcedAwake: false,
+  });
+
+  assert.match(sleepStatusMessage(1), /asleep/i);
+  assert.match(sleepStatusMessage(4), /one more message/i);
 });

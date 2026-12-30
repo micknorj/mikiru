@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readBoundedText } from '../src/shared/http.ts';
-import { Api } from '../src/client/api.ts';
-import { GroqProvider } from '../backend/providers/groq.ts';
-import { modelConfig } from '../backend/config.ts';
+import { Api } from '../src/frontend/api.ts';
+import { GroqProvider } from '../src/backend/providers/groq.ts';
+import { modelConfig } from '../src/backend/config.ts';
 import { request } from './fixtures.ts';
 
 test('abort cancels a stalled body read and never returns partial content', async () => {

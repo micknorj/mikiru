@@ -1,33 +1,187 @@
-import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { access } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { prepareWorker } from './prepare-worker.mjs';
-import { dirname, join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
-import { localWranglerEnv } from './wrangler-local-env.mjs';
+import { startLocalWorker } from './local-worker.mjs';
+import { createDevArtworkResolver } from './dev-art-proxy.mjs';
+import { createWorker } from '../src/backend/worker.ts';
+import { fixtureProvider } from '../src/backend/fixture.ts';
+
 const fixture = process.argv.includes('--fixture');
-try {
-  if (!fixture && (!process.env.GROQ_API_KEY || process.env.MIKIRU_ZDR_CONFIRMED !== 'true')) throw new Error('PRIVATE_CONFIGURATION_REQUIRED');
-  const config = await prepareWorker({ fixture, dev: true, target: fixture ? '.private/worker-fixture' : '.private/worker-dev' });
-  const emptyEnv = join(dirname(config), 'process-only.env');
-  await writeFile(emptyEnv, '# No values. Required secrets come directly from process memory.\n');
-  const environment = localWranglerEnv();
-  if (fixture) delete environment.GROQ_API_KEY;
-  const child = spawn(process.execPath, ['node_modules/wrangler/bin/wrangler.js', 'dev', '--local', '--ip', '127.0.0.1', '--port', '8787', '--config', config, '--env-file', emptyEnv], {
-    stdio: ['inherit', 'pipe', 'pipe'], env: environment,
-  });
-  // Required secrets load directly from this process. No credential file is generated.
-  const safeOutput = line => {
-    const key = process.env.GROQ_API_KEY;
-    // Wrangler masks secret bindings; fail closed if an unexpected line contains one.
-    process.stdout.write(key && line.includes(key) ? '[Private output suppressed]\n' : line);
-  };
-  // Buffer by line so a secret split across pipe chunks cannot escape redaction.
-  for (const stream of [child.stdout, child.stderr]) {
-    let pending = '';
-    stream.setEncoding('utf8');
-    stream.on('data', chunk => { pending += chunk; let end; while ((end = pending.indexOf('\n')) >= 0) { safeOutput(pending.slice(0, end + 1)); pending = pending.slice(end + 1); } });
-    stream.on('end', () => { if (pending) safeOutput(pending); });
+const port = Number(process.env.MIKIRU_DEV_API_PORT ?? 8787);
+const allowedOrigin = process.env.ALLOWED_ORIGIN ?? 'http://127.0.0.1:5173';
+
+async function fileExists(path) {
+  try { await access(resolve(path)); return true; }
+  catch { return false; }
+}
+
+/**
+ * Inspects non-fixture dev requirements and returns crisp, actionable messages
+ * without ever echoing secret values.
+ */
+export async function diagnoseBackendConfig(env = process.env, exists = fileExists) {
+  const missing = [];
+  if (!env.GROQ_API_KEY?.trim()) {
+    missing.push('Missing GROQ_API_KEY (set it in .private/backend.env or process env).');
   }
-  child.on('exit', code => { process.exitCode = code ?? 1; });
-  process.on('SIGINT', () => child.kill('SIGINT'));
-  process.on('SIGTERM', () => child.kill('SIGTERM'));
-} catch { console.error('Local Worker could not start. Check the ignored private inputs and backend configuration.'); process.exitCode = 1; }
+  if (!env.TURNSTILE_SECRET_KEY?.trim()) {
+    missing.push('Missing TURNSTILE_SECRET_KEY (set it in .private/backend.env or process env).');
+  }
+  if (!(await exists('.private/runtime-compact.md'))) {
+    missing.push('Missing .private/runtime-compact.md (maintainer runtime prompt file).');
+  }
+  if (!(await exists('.private/character.webp'))) {
+    missing.push('Missing .private/character.webp (run with --fixture or `npm run dev:preview` to use Cloudflare/synthetic artwork).');
+  }
+  return missing;
+}
+
+/**
+ * Starts the local fixture HTTP server wrapping the real Worker Fetch handler
+ * plus the dev-only Cloudflare/local/fixture artwork resolver.
+ */
+export async function startDevFixtureServer({
+  port: listenPort = port,
+  origin = allowedOrigin,
+  artMode = process.env.MIKIRU_DEV_ART_SOURCE ?? 'cloudflare',
+  artOrigin = process.env.MIKIRU_DEV_ART_ORIGIN,
+  fetcher,
+  log = msg => console.log(msg),
+} = {}) {
+  const resolver = createDevArtworkResolver({ mode: artMode, upstreamOrigin: artOrigin, fetcher, log });
+  const worker = createWorker('LOCAL_TECHNICAL_FIXTURE', {
+    provider: fixtureProvider,
+    skipTurnstileForFixture: true,
+  });
+
+  const env = {
+    ALLOWED_ORIGIN: origin,
+    ASSETS: {
+      async fetch(req) {
+        const pathname = new URL(req.url).pathname;
+        if (pathname === '/mikiru-sm.webp') return (await resolver.resolveCharacter('sm', req.signal)) ?? new Response(null, { status: 404 });
+        if (pathname === '/mikiru-md.webp') return (await resolver.resolveCharacter('md', req.signal)) ?? new Response(null, { status: 404 });
+        if (pathname === '/mikiru-lg.webp') return (await resolver.resolveCharacter('lg', req.signal)) ?? new Response(null, { status: 404 });
+        if (pathname === '/mikiru.webp') return (await resolver.resolveCharacter(undefined, req.signal)) ?? new Response(null, { status: 404 });
+        const sceneMatch = /^\/scene-([a-z0-9][a-z0-9-]{0,39})\.webp$/.exec(pathname);
+        if (sceneMatch) return (await resolver.resolveScene(sceneMatch[1], req.signal)) ?? new Response(null, { status: 404 });
+        return new Response(null, { status: 404 });
+      },
+    },
+  };
+
+  const server = createServer(async (req, res) => {
+    const clientAbort = new AbortController();
+    req.once('aborted', () => clientAbort.abort());
+    res.once('close', () => { if (!res.writableEnded) clientAbort.abort(); });
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const headers = new Headers();
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(',') : value);
+      }
+      const method = req.method ?? 'GET';
+      const incoming = new URL(req.url ?? '/', `http://127.0.0.1:${listenPort}`);
+
+      // Normalize optional /api/art/mikiru-(sm|md|lg) convenience paths to /api/art/mikiru?size=...
+      const alias = /^\/api\/art\/mikiru-(sm|md|lg)$/.exec(incoming.pathname);
+      const normalizedUrl = alias
+        ? `http://127.0.0.1:${listenPort}/api/art/mikiru?size=${alias[1]}`
+        : incoming.href;
+
+      // Capture active art source header from resolver when artwork is requested.
+      let artSourceHeader = null;
+      const wrappedEnv = {
+        ...env,
+        ASSETS: {
+          async fetch(assetReq) {
+            const resp = await env.ASSETS.fetch(assetReq);
+            artSourceHeader = resp.headers.get('x-mikiru-art-source');
+            return resp;
+          },
+        },
+      };
+
+      const workerResp = await worker.fetch(
+        new Request(normalizedUrl, {
+          method,
+          headers,
+          signal: clientAbort.signal,
+          ...(method === 'GET' || method === 'HEAD' || method === 'OPTIONS' ? {} : { body: Buffer.concat(chunks) }),
+        }),
+        wrappedEnv,
+      );
+      if (res.destroyed) return;
+      const outHeaders = Object.fromEntries(workerResp.headers);
+      if (artSourceHeader) {
+        outHeaders['x-mikiru-art-source'] = artSourceHeader;
+        const exposed = outHeaders['access-control-expose-headers'];
+        outHeaders['access-control-expose-headers'] = exposed
+          ? `${exposed}, X-Mikiru-Art-Source`
+          : 'X-Mikiru-Art-Source';
+      }
+      res.writeHead(workerResp.status, outHeaders);
+      res.end(Buffer.from(await workerResp.arrayBuffer()));
+    } catch {
+      if (res.destroyed) return;
+      res.writeHead(500, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end('{"error":{"code":"INTERNAL_ERROR"}}');
+    }
+  });
+
+  await new Promise((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(listenPort, '127.0.0.1', resolveListen);
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+  const url = new URL(`http://127.0.0.1:${actualPort}/`);
+  return {
+    url,
+    mode: resolver.mode,
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise(resolveClose => server.close(() => resolveClose()));
+    },
+  };
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
+if (isMain) {
+  try {
+    if (fixture) {
+      const devServer = await startDevFixtureServer();
+      console.log(`Local fixture Worker ready at ${devServer.url.href} (MIKIRU_DEV_ART_SOURCE=${devServer.mode})`);
+      const stop = () => { void devServer.close().finally(() => process.exit(0)); };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    } else {
+      const missing = await diagnoseBackendConfig();
+      if (missing.length) {
+        console.error('Local backend Worker could not start due to missing configuration:');
+        for (const item of missing) console.error(`  - ${item}`);
+        console.error('Tip: Run `npm run dev:preview` (or `npm run dev:fixture`) for local visual development with Cloudflare artwork and no secrets.');
+        process.exitCode = 1;
+      } else {
+        const config = await prepareWorker({ fixture: false, dev: true, target: '.local/worker-dev' });
+        const secrets = {
+          GROQ_API_KEY: process.env.GROQ_API_KEY,
+          TURNSTILE_SECRET_KEY: process.env.TURNSTILE_SECRET_KEY,
+        };
+        const worker = await startLocalWorker(config, { port, secrets });
+        console.log('Local Worker ready at ' + worker.url.href);
+        const stop = () => worker.close().catch(() => { process.exitCode = 1; });
+        process.once('SIGINT', stop);
+        process.once('SIGTERM', stop);
+      }
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'Unknown error';
+    console.error(`Local Worker could not start (${reason}).`);
+    console.error('Tip: For local visual preview without secrets, run `npm run dev:preview` or `npm run dev:fixture`.');
+    process.exitCode = 1;
+  }
+}

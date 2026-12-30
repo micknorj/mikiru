@@ -1,6 +1,7 @@
 // Public contract ceilings. The backend enforces them again.
 export const LIMITS = {
   USER_CHARS: 8_000,
+  USER_BYTES: 16_000,
   REPLY_CHARS: 8_000,
   BODY_BYTES: 256 * 1024,
   MODEL_BYTES: 64 * 1024,
@@ -8,13 +9,18 @@ export const LIMITS = {
   MAX_MEMORY_ITEMS: 128,
   MAX_MEMORY_OPS: 24,
   MEMORY_TEXT_CHARS: 512,
-  INPUT_DATA_HARD_MAX: 16_672,
-  // Byte-estimated data budgets, not guarantees about provider token quotas.
-  CONTEXT_TARGET: 6_000,
-  COMPACTION_TRIGGER: 6_000,
+  // Byte-estimated data budgets with framing/escape headroom (not exact provider token quotas).
+  INPUT_DATA_HARD_MAX: 32_768,
+  MEMORY_CONTEXT_BUDGET: 10_240,
+  CONTEXT_TARGET: 8_000,
+  COMPACTION_TRIGGER: 8_000,
+  DEFAULT_TURN_WINDOW: 60,
+  OLDER_TURN_PAGE: 40,
   API_TIMEOUT_MS: 50_000,
+  RESET_DELETE_TIMEOUT_MS: 4_000,
   JUST_WOKE_WINDOW_MINUTES: 30,
-  SLEEP_FADE_MS: 1_600,
+  SLEEP_WAKE_ATTEMPTS: 5,
+  SLEEP_AWAKE_WINDOW_MS: 20 * 60 * 1_000,
   STORAGE_WARNING_BYTES: 50 * 1024 * 1024,
 } as const;
 

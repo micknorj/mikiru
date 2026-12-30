@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LocalMetrics, type RequestMeasurement } from '../backend/local-metrics.ts';
+import { LocalMetrics, type RequestMeasurement } from '../src/backend/local-metrics.ts';
 
 test('local measurements remain isolated across concurrent requests and record only timings/usage', async () => {
   const records: RequestMeasurement[] = [];

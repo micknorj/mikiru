@@ -1,35 +1,66 @@
-name: Mikiru GitHub Pages
+name: Mikiru CI & GitHub Pages
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: mikiru-pages
+  group: mikiru-pages-${{ github.event_name == 'workflow_dispatch' && 'deploy' || github.ref }}
   cancel-in-progress: true
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-24.04
+    env:
+      DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
+      WRANGLER_SEND_METRICS: 'false'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
-      - name: Require public API configuration
-        env:
-          VITE_API_BASE_URL: ${{ vars.MIKIRU_API_BASE_URL }}
-        run: test -n "$VITE_API_BASE_URL"
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run check
+      - run: npm run test:worker-local
+      - run: npm run worker:check -- --fixture
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Build and verify production Pages bundle locally
         env:
-          VITE_API_BASE_URL: ${{ vars.MIKIRU_API_BASE_URL }}
+          VITE_API_BASE_URL: https://api.mikiru.invalid
+        run: |
+          npm run build:frontend
+          npm run test:browser-production
+
+  build-pages:
+    if: github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
+      WRANGLER_SEND_METRICS: 'false'
+      VITE_API_BASE_URL: ${{ vars.MIKIRU_API_BASE_URL || 'https://mikiru.norj.workers.dev' }}
+      VITE_TURNSTILE_SITE_KEY: ${{ vars.MIKIRU_TURNSTILE_SITE_KEY || '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
       - uses: actions/upload-pages-artifact@v5
         with:
           path: dist/frontend
+
   deploy:
-    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    needs: build-pages
     runs-on: ubuntu-24.04
     permissions:
       pages: write
@@ -38,6 +69,6 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Deploy approved main build
+      - name: Deploy owner-initiated Pages build
         id: deployment
         uses: actions/deploy-pages@v5
