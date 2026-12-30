@@ -36,6 +36,7 @@
   "overrides": {
     "esbuild": "$esbuild",
     "sharp": "$sharp",
+    "undici": "8.14.1",
     "zod": "$zod"
   },
   "devDependencies": {
