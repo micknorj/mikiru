@@ -6,6 +6,9 @@ export default defineConfig(({ command, mode }) => {
   const loaded = loadEnv(mode, envDir, 'VITE_');
   const apiBaseUrl = process.env.VITE_API_BASE_URL ?? loaded.VITE_API_BASE_URL ?? '';
   const turnstileKey = (process.env.VITE_TURNSTILE_SITE_KEY ?? loaded.VITE_TURNSTILE_SITE_KEY ?? '').trim();
+  if (turnstileKey && command === 'build' && !/^[A-Za-z0-9_-]{10,128}$/.test(turnstileKey)) {
+    throw new Error('Invalid VITE_TURNSTILE_SITE_KEY format.');
+  }
 
   let apiOrigin = '';
   if (apiBaseUrl) {

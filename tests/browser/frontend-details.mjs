@@ -52,15 +52,18 @@ try {
       await page.keyboard.press('Escape');
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
 
-      // Verify typing does not wipe unrelated non-input error states.
+      // Verify failed-reply error is shown once in the failure card (not duplicated in #composer-status)
+      // and typing does not wipe the request failure state.
       const input = page.getByRole('textbox', { name: 'Message' });
       await page.route('**/api/chat', route => route.abort('failed'));
       await input.fill('Trigger network error');
       await sendBtn.click();
       await page.getByRole('button', { name: 'Retry message' }).waitFor();
-      assert.equal(await page.locator('#composer-status').innerText(), 'Connection lost. Try again.');
+      assert.equal(await page.locator('.failed-reply .message-text').innerText(), 'Connection lost. Try again.');
+      assert.equal(await page.locator('#composer-status').innerText(), '');
       await input.fill('Editing draft while error visible');
-      assert.equal(await page.locator('#composer-status').innerText(), 'Connection lost. Try again.');
+      assert.equal(await page.locator('.failed-reply .message-text').innerText(), 'Connection lost. Try again.');
+      assert.equal(await page.locator('#composer-status').innerText(), '');
 
       assert.deepEqual(errors, []);
       await context.close();

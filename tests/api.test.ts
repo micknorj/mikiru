@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Api, ApiFailure, apiBase } from '../src/frontend/api.ts';
-import { TurnstileBlockedError } from '../src/frontend/turnstile.ts';
+import { TurnstileBlockedError, TurnstileChallengeError, TurnstileClient, turnstileSiteKey } from '../src/frontend/turnstile.ts';
 import { request, response } from './fixtures.ts';
 import { LIMITS } from '../src/shared/config.ts';
 
@@ -62,6 +62,144 @@ test('API attaches X-Turnstile-Token when provided and surfaces TURNSTILE_BLOCKE
     throw new TurnstileBlockedError();
   });
   await assert.rejects(blocked.chat(r, signal()), (e: unknown) => e instanceof ApiFailure && e.code === 'TURNSTILE_BLOCKED');
+
+  const challengeFailed = new Api(base, async () => { throw new Error('should not fetch'); }, LIMITS.API_TIMEOUT_MS, async () => {
+    throw new TurnstileChallengeError('110200');
+  });
+  await assert.rejects(challengeFailed.chat(r, signal()), (e: unknown) => e instanceof ApiFailure && e.code === 'TURNSTILE_FAILED');
+});
+
+test('TurnstileClient validates sitekeys, retries after failed script load, and classifies error codes cleanly', async () => {
+  assert.equal(turnstileSiteKey(''), null);
+  assert.equal(turnstileSiteKey(' "0x4AAAAAAA" '), null);
+  assert.equal(turnstileSiteKey(' 1x00000000000000000000AA '), '1x00000000000000000000AA');
+
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  type Listener = () => void;
+  type MockEl = {
+    tag: string;
+    src: string;
+    async: boolean;
+    defer: boolean;
+    dataset: Record<string, string>;
+    style: Record<string, string>;
+    attrs: Record<string, string>;
+    listeners: Map<string, Listener[]>;
+    removed: boolean;
+    setAttribute(k: string, v: string): void;
+    addEventListener(type: string, fn: Listener): void;
+    emit(type: string): void;
+    remove(): void;
+  };
+  const headChildren: MockEl[] = [];
+  const bodyChildren: MockEl[] = [];
+  const makeEl = (tag: string): MockEl => {
+    const el: MockEl = {
+      tag,
+      src: '',
+      async: false,
+      defer: false,
+      dataset: {},
+      style: {},
+      attrs: {},
+      listeners: new Map(),
+      removed: false,
+      setAttribute(k, v) { el.attrs[k] = v; },
+      addEventListener(type, fn) { el.listeners.set(type, [...(el.listeners.get(type) ?? []), fn]); },
+      emit(type) { for (const fn of el.listeners.get(type) ?? []) fn(); },
+      remove() {
+        el.removed = true;
+        for (const list of [headChildren, bodyChildren]) {
+          const i = list.indexOf(el);
+          if (i >= 0) list.splice(i, 1);
+        }
+      },
+    };
+    return el;
+  };
+
+  let renderOpts: {
+    callback: (token: string) => void;
+    'error-callback': (code?: string | number) => boolean;
+    'expired-callback': () => void;
+    'timeout-callback': () => void;
+  } | null = null;
+  let scriptAttempts = 0;
+  let executeMode: 'ok' | '200500' | '110200' | 'expired' = 'ok';
+  let resetCount = 0;
+
+  const mockWindow: { turnstile?: unknown } = {};
+  const mockDocument = {
+    createElement: (tag: string) => makeEl(tag),
+    querySelector: (sel: string) => sel === 'script[data-mikiru-turnstile]'
+      ? (headChildren.find(el => el.dataset.mikiruTurnstile === '1') ?? null)
+      : null,
+    head: {
+      append(el: MockEl) {
+        headChildren.push(el);
+        scriptAttempts++;
+        queueMicrotask(() => {
+          if (scriptAttempts === 1) {
+            el.emit('error');
+            return;
+          }
+          mockWindow.turnstile = {
+            render(_container: unknown, opts: NonNullable<typeof renderOpts>) {
+              renderOpts = opts;
+              return 'wid-1';
+            },
+            reset() { resetCount++; },
+            remove() {},
+            execute() {
+              if (executeMode === 'ok') renderOpts?.callback('tok-live');
+              else if (executeMode === '200500') assert.equal(renderOpts?.['error-callback']('200500'), true);
+              else if (executeMode === '110200') assert.equal(renderOpts?.['error-callback']('110200'), true);
+              else renderOpts?.['expired-callback']();
+            },
+          };
+          el.emit('load');
+        });
+      },
+    },
+    body: {
+      append(el: MockEl) { bodyChildren.push(el); },
+    },
+  };
+
+  Object.assign(globalThis, { window: mockWindow, document: mockDocument });
+  try {
+    const client = new TurnstileClient('1x00000000000000000000AA');
+    // Attempt 1: script error rejects with TurnstileBlockedError and removes stale <script>.
+    await assert.rejects(client.token(signal()), (e: unknown) => e instanceof TurnstileBlockedError);
+    assert.equal(headChildren.length, 0, 'failed script tag is removed so retries can reload');
+
+    // Attempt 2: script loads (async without defer) and yields token.
+    assert.equal(await client.token(signal()), 'tok-live');
+    assert.equal(scriptAttempts, 2);
+    assert.equal(headChildren[0]?.async, true);
+    assert.equal(headChildren[0]?.defer, false);
+
+    // Attempt 3: domain/config error 110200 -> TurnstileChallengeError (NOT TurnstileBlockedError).
+    executeMode = '110200';
+    await assert.rejects(client.token(signal()), (e: unknown) => e instanceof TurnstileChallengeError && e.errorCode === '110200');
+    assert.equal(resetCount, 1);
+
+    // Attempt 4: iframe load error 200500 -> TurnstileBlockedError.
+    executeMode = '200500';
+    await assert.rejects(client.token(signal()), (e: unknown) => e instanceof TurnstileBlockedError);
+
+    // Attempt 5: expired callback -> TurnstileChallengeError.
+    executeMode = 'expired';
+    await assert.rejects(client.token(signal()), (e: unknown) => e instanceof TurnstileChallengeError && e.errorCode === 'expired');
+
+    client.dispose();
+  } finally {
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+    if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = originalDocument;
+  }
 });
 
 test('API rejects malformed, oversized and schema-invalid successful responses', async () => {

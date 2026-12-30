@@ -198,15 +198,16 @@ test('retry crossing bedtime records sleep attempt and keeps draft without hitti
   storage.close();
 });
 
-test('failed inference is RAM-only, shows cooldown & Turnstile blocker errors clearly, and retry uses committed revision', async () => {
+test('failed inference is RAM-only, shows cooldown & distinct Turnstile errors clearly, and retry uses committed revision', async () => {
   const seen: number[] = [];
-  let failKind: 'rate' | 'turnstile' | 'ok' = 'rate';
+  let failKind: 'rate' | 'turnstile-blocked' | 'turnstile-failed' | 'ok' = 'rate';
   const { storage, controller } = setup({
     compact,
     chat: async r => {
       seen.push(r.baseRevision);
       if (failKind === 'rate') throw new ApiFailure('RATE_LIMITED', 12);
-      if (failKind === 'turnstile') throw new ApiFailure('TURNSTILE_BLOCKED');
+      if (failKind === 'turnstile-blocked') throw new ApiFailure('TURNSTILE_BLOCKED');
+      if (failKind === 'turnstile-failed') throw new ApiFailure('TURNSTILE_FAILED');
       return response(r);
     },
   });
@@ -217,13 +218,17 @@ test('failed inference is RAM-only, shows cooldown & Turnstile blocker errors cl
   assert.match(controller.error, /12s/);
   assert.deepEqual(await storage.read(), original);
 
-  failKind = 'turnstile';
+  failKind = 'turnstile-blocked';
   await controller.retry();
-  assert.match(controller.error, /Cloudflare Turnstile/i);
+  assert.match(controller.error, /content blocker.*Cloudflare Turnstile/i);
+
+  failKind = 'turnstile-failed';
+  await controller.retry();
+  assert.equal(controller.error, 'Verification failed. Refresh the page or try again.');
 
   failKind = 'ok';
   await controller.retry();
-  assert.deepEqual(seen, [0, 0, 0]);
+  assert.deepEqual(seen, [0, 0, 0, 0]);
   assert.equal((await storage.read()).turns.length, 1);
   storage.close();
 });

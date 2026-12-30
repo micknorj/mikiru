@@ -10,6 +10,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
 const root = resolve(process.env.MIKIRU_PRODUCTION_DIR ?? 'dist/frontend');
 const mount = '/mikiru/';
 const apiOrigin = process.env.VITE_API_BASE_URL ? new URL(process.env.VITE_API_BASE_URL).origin : 'https://api.mikiru.invalid';
+const turnstileKey = (process.env.VITE_TURNSTILE_SITE_KEY ?? '').trim();
+const turnstileOrigin = 'https://challenges.cloudflare.com';
 const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css' };
 
 const server = createServer(async (req, res) => {
@@ -47,6 +49,7 @@ try {
   const violations = [];
   const errors = [];
   const urls = [];
+  const seenTurnstileTokens = [];
   page.on('pageerror', e => errors.push(e.message));
   page.on('request', r => urls.push(r.url()));
   await page.clock.install({ time: new Date('2026-10-05T05:00:00Z') });
@@ -59,12 +62,38 @@ try {
     const req = route.request();
     const url = new URL(req.url());
     if (url.origin === origin) return route.continue();
+    if (turnstileKey && url.origin === turnstileOrigin && url.pathname === '/turnstile/v0/api.js') {
+      assert.equal(url.searchParams.get('render'), 'explicit');
+      return route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'application/javascript' },
+        body: `
+          window.__turnstileCalls = { renders: 0, resets: 0, executes: 0, sitekeys: [] };
+          window.turnstile = {
+            render(container, opts) {
+              window.__turnstileCalls.renders++;
+              window.__turnstileCalls.sitekeys.push(opts.sitekey);
+              window.__turnstileOpts = opts;
+              return 'mock-widget-1';
+            },
+            reset() { window.__turnstileCalls.resets++; },
+            remove() {},
+            execute() {
+              window.__turnstileCalls.executes++;
+              const n = window.__turnstileCalls.executes;
+              queueMicrotask(() => window.__turnstileOpts.callback('mock-turnstile-token-' + n));
+            },
+          };
+        `,
+      });
+    }
     if (url.origin !== apiOrigin) return route.abort();
     const headers = { ...fixtureHeaders, 'Content-Type': 'application/json' };
     if (url.pathname === '/api/art/mikiru') return route.fulfill({ status: 200, headers: { ...headers, 'Content-Type': 'image/webp' }, body: art });
     if (url.pathname.startsWith('/api/art/scene/')) return route.fulfill({ status: 404, headers });
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: { ...headers, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'content-type, x-turnstile-token' } });
     assert.equal(url.pathname, '/api/chat');
+    if (turnstileKey) seenTurnstileTokens.push(req.headers()['x-turnstile-token'] ?? '');
     const r = req.postDataJSON();
     return route.fulfill({
       status: 200,
@@ -84,6 +113,12 @@ try {
   });
 
   await page.goto(base);
+  const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
+  if (turnstileKey) {
+    assert.match(csp ?? '', /script-src 'self' https:\/\/challenges\.cloudflare\.com/);
+    assert.match(csp ?? '', /frame-src https:\/\/challenges\.cloudflare\.com/);
+    assert.match(csp ?? '', /connect-src [^;]*https:\/\/challenges\.cloudflare\.com/);
+  }
   await page.waitForFunction(() => document.querySelector('.portrait')?.naturalWidth === 64);
   assert.equal(await page.locator('.mikiru-prototype-picker').count(), 0, 'no dev sandbox in dist/frontend');
 
@@ -93,10 +128,18 @@ try {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await page.getByText('<b>literal text</b>', { exact: true }).waitFor();
   assert.equal(await page.locator('.message-text b').count(), 0);
+  if (turnstileKey) {
+    await page.getByRole('textbox', { name: 'Message' }).fill('Second turn verifies reset + execute');
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.mikiru-message').length === 2);
+    assert.deepEqual(seenTurnstileTokens, ['mock-turnstile-token-1', 'mock-turnstile-token-2']);
+    const tsCalls = await page.evaluate(() => window.__turnstileCalls);
+    assert.deepEqual(tsCalls, { renders: 1, resets: 1, executes: 2, sitekeys: [turnstileKey] });
+  }
 
   // Returning user resumes directly in Chat on reload.
   await page.reload();
-  await page.getByText('<b>literal text</b>', { exact: true }).waitFor();
+  await page.waitForFunction(n => document.querySelectorAll('.mikiru-message').length === n, turnstileKey ? 2 : 1);
   assert.equal(await page.getByRole('textbox', { name: 'Message' }).isVisible(), true);
 
   // Shared dialog.about holds honest disclosures.
@@ -112,12 +155,15 @@ try {
   await page.getByRole('menuitem', { name: 'Reset Mikiru…' }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.equal(await page.locator('.mikiru-message').count(), 1);
+  assert.equal(await page.locator('.mikiru-message').count(), turnstileKey ? 2 : 1);
 
   violations.push(...await page.evaluate(() => window.__violations ?? []));
   assert.deepEqual(violations, []);
   assert.deepEqual(errors, []);
-  assert.ok(urls.every(url => url.startsWith(base) || new URL(url).origin === apiOrigin));
+  assert.ok(urls.every(url => {
+    const u = new URL(url);
+    return url.startsWith(base) || u.origin === apiOrigin || (Boolean(turnstileKey) && u.origin === turnstileOrigin);
+  }));
   console.log('Production build passed strict CSP (font-src none, 0 violations), zero bundled fonts, zero dev sandbox leakage, shared dialog.about, left-of-Send options menu, direct Chat resume, and literal rendering.');
   await context.close();
 } finally {

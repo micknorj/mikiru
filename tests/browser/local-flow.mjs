@@ -164,9 +164,10 @@ try {
     await send(page, `Recover safely from ${failure}.`);
     await page.getByRole('button', { name: 'Retry message', exact: true }).waitFor();
     assert.deepEqual(await readState(page), state, failure);
-    const statusText = await page.locator('#composer-status').innerText();
-    if (failure === 'rate-limit') assert.match(statusText, /12s/);
-    if (failure === 'network') assert.equal(statusText, 'Connection lost. Try again.');
+    const failedText = await page.locator('.failed-reply .message-text').innerText();
+    if (failure === 'rate-limit') assert.match(failedText, /12s/);
+    if (failure === 'network') assert.equal(failedText, 'Connection lost. Try again.');
+    assert.equal(await page.locator('#composer-status').innerText(), '', 'request error is not duplicated above composer');
     mode = 'success';
     badBackend = false;
     networkFailure = false;

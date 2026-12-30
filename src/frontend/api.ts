@@ -5,6 +5,7 @@ import {
 } from '../shared/contracts.ts';
 import { LIMITS } from '../shared/config.ts';
 import { readBoundedText } from '../shared/http.ts';
+import { TurnstileBlockedError, TurnstileChallengeError } from './turnstile.ts';
 
 type ApiFailureCode = ErrorCode | 'NETWORK_ERROR' | 'TIMEOUT' | 'TURNSTILE_BLOCKED';
 
@@ -87,9 +88,12 @@ export class Api {
         try {
           const token = await this.getTurnstileToken(combined);
           if (token) headers['X-Turnstile-Token'] = token;
-        } catch {
+        } catch (error) {
           signal.throwIfAborted();
           if (timeout.aborted) throw new ApiFailure('TIMEOUT');
+          if (error instanceof ApiFailure) throw error;
+          if (error instanceof TurnstileChallengeError) throw new ApiFailure('TURNSTILE_FAILED');
+          if (error instanceof TurnstileBlockedError) throw new ApiFailure('TURNSTILE_BLOCKED');
           throw new ApiFailure('TURNSTILE_BLOCKED');
         }
       }

@@ -254,6 +254,8 @@ test('active runtime/configuration contains no AWS dependencies, R2, KV, ZDR cla
   assert.match(pagesWorkflow, /api\/chat/);
   assert.match(pagesWorkflow, /api\/art\/mikiru/);
   assert.match(pagesWorkflow, /x-turnstile-token/);
+  assert.match(pagesWorkflow, /TURNSTILE_FAILED/);
+  assert.match(pagesWorkflow, /MIKIRU_TURNSTILE_SITE_KEY/);
   const backendFiles = await readdir('src/backend');
   assert.equal(backendFiles.some(name => /aws|lambda|local-content|local-server/i.test(name)), false);
 });

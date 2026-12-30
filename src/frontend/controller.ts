@@ -45,8 +45,9 @@ function failureMessage(error: unknown, committing: boolean): string {
       case 'NETWORK_ERROR':
         return 'Connection lost. Try again.';
       case 'TURNSTILE_BLOCKED':
-      case 'TURNSTILE_FAILED':
         return 'Verification was blocked by your browser or content blocker. Allow Cloudflare Turnstile for this site to send messages.';
+      case 'TURNSTILE_FAILED':
+        return 'Verification failed. Refresh the page or try again.';
       case 'MODEL_INVALID_OUTPUT':
         return 'The reply could not be completed. Try again.';
       case 'CONTEXT_LIMIT':

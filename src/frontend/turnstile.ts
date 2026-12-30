@@ -6,7 +6,7 @@ type TurnstileApi = {
       execution: 'execute';
       appearance: 'interaction-only' | 'execute';
       callback: (token: string) => void;
-      'error-callback': () => void;
+      'error-callback': (errorCode?: string | number) => boolean;
       'expired-callback': () => void;
       'timeout-callback': () => void;
     },
@@ -28,18 +28,36 @@ export class TurnstileBlockedError extends Error {
   }
 }
 
+export class TurnstileChallengeError extends Error {
+  readonly errorCode: string | undefined;
+
+  constructor(errorCode?: string) {
+    super('TURNSTILE_FAILED');
+    this.errorCode = errorCode;
+  }
+}
+
 const SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 const LOAD_TIMEOUT_MS = 10_000;
 const EXEC_TIMEOUT_MS = 15_000;
+const SITEKEY_PATTERN = /^[A-Za-z0-9_-]{10,128}$/;
 
-function turnstileSiteKey(value = import.meta.env?.VITE_TURNSTILE_SITE_KEY ?? ''): string | null {
+export function turnstileSiteKey(value = import.meta.env?.VITE_TURNSTILE_SITE_KEY ?? ''): string | null {
   const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  return SITEKEY_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+function classifyErrorCode(raw?: string | number): Error {
+  const code = raw === undefined ? '' : String(raw).trim();
+  // Cloudflare Turnstile error 200500 indicates the Turnstile iframe itself failed to load (commonly blocked).
+  if (code === '200500') return new TurnstileBlockedError();
+  return new TurnstileChallengeError(code || undefined);
 }
 
 /**
  * Invisible Cloudflare Turnstile client. Produces a fresh single-use token on send
- * with zero visible CAPTCHA widget, and reports a clear error if blocked by a privacy tool.
+ * with zero visible CAPTCHA widget, and distinguishes blocked scripts/iframes from
+ * challenge/configuration failures.
  */
 export class TurnstileClient {
   private readonly siteKey: string | null;
@@ -62,18 +80,22 @@ export class TurnstileClient {
     if (window.turnstile) return Promise.resolve(window.turnstile);
     if (this.scriptPromise) return this.scriptPromise;
 
+    // Remove any stale script tag from an earlier failed/timed-out attempt so retries reload cleanly.
+    document.querySelector('script[data-mikiru-turnstile]')?.remove();
+
     this.scriptPromise = new Promise<TurnstileApi>((resolve, reject) => {
-      const existing = document.querySelector<HTMLScriptElement>('script[data-mikiru-turnstile]');
-      const script = existing ?? document.createElement('script');
+      const script = document.createElement('script');
       let settled = false;
       const finish = (api?: TurnstileApi, err?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         signal.removeEventListener('abort', onAbort);
-        if (api) resolve(api);
-        else {
+        if (api) {
+          resolve(api);
+        } else {
           this.scriptPromise = null;
+          script.remove();
           reject(err ?? new TurnstileBlockedError());
         }
       };
@@ -87,16 +109,64 @@ export class TurnstileClient {
       }, { once: true });
       script.addEventListener('error', () => finish(undefined, new TurnstileBlockedError()), { once: true });
 
-      if (!existing) {
-        script.dataset.mikiruTurnstile = '1';
-        script.src = SCRIPT_URL;
-        script.async = true;
-        script.defer = true;
-        document.head.append(script);
-      }
+      script.dataset.mikiruTurnstile = '1';
+      script.src = SCRIPT_URL;
+      script.async = true;
+      document.head.append(script);
     });
 
     return this.scriptPromise;
+  }
+
+  private ensureContainer(): HTMLDivElement {
+    if (!this.container) {
+      const host = document.createElement('div');
+      host.setAttribute('aria-hidden', 'true');
+      host.style.position = 'fixed';
+      host.style.bottom = '0';
+      host.style.right = '0';
+      host.style.width = '0';
+      host.style.height = '0';
+      host.style.overflow = 'hidden';
+      host.style.pointerEvents = 'none';
+      document.body.append(host);
+      this.container = host;
+    }
+    return this.container;
+  }
+
+  private renderWidget(api: TurnstileApi): string {
+    const container = this.ensureContainer();
+    return api.render(container, {
+      sitekey: this.siteKey!,
+      execution: 'execute',
+      appearance: 'execute',
+      callback: (tok: string) => {
+        const resolve = this.pendingResolve;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        resolve?.(tok);
+      },
+      'error-callback': (errorCode?: string | number) => {
+        const reject = this.pendingReject;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        reject?.(classifyErrorCode(errorCode));
+        return true;
+      },
+      'expired-callback': () => {
+        const reject = this.pendingReject;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        reject?.(new TurnstileChallengeError('expired'));
+      },
+      'timeout-callback': () => {
+        const reject = this.pendingReject;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        reject?.(new TurnstileChallengeError('timeout'));
+      },
+    });
   }
 
   async token(signal: AbortSignal): Promise<string | null> {
@@ -105,49 +175,6 @@ export class TurnstileClient {
     const api = await this.loadScript(signal);
     signal.throwIfAborted();
 
-    if (!this.container) {
-      const host = document.createElement('div');
-      host.className = 'sr-only';
-      host.setAttribute('aria-hidden', 'true');
-      document.body.append(host);
-      this.container = host;
-    }
-
-    if (this.widgetId === null) {
-      this.widgetId = api.render(this.container, {
-        sitekey: this.siteKey,
-        execution: 'execute',
-        appearance: 'execute',
-        callback: (tok: string) => {
-          const resolve = this.pendingResolve;
-          this.pendingResolve = null;
-          this.pendingReject = null;
-          resolve?.(tok);
-        },
-        'error-callback': () => {
-          const reject = this.pendingReject;
-          this.pendingResolve = null;
-          this.pendingReject = null;
-          reject?.(new TurnstileBlockedError());
-        },
-        'expired-callback': () => {
-          const reject = this.pendingReject;
-          this.pendingResolve = null;
-          this.pendingReject = null;
-          reject?.(new TurnstileBlockedError());
-        },
-        'timeout-callback': () => {
-          const reject = this.pendingReject;
-          this.pendingResolve = null;
-          this.pendingReject = null;
-          reject?.(new TurnstileBlockedError());
-        },
-      });
-    } else {
-      api.reset(this.widgetId);
-    }
-
-    const widgetId = this.widgetId;
     return await new Promise<string>((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
@@ -161,19 +188,30 @@ export class TurnstileClient {
         this.pendingResolve = null;
         this.pendingReject = null;
         if (tok !== undefined) resolve(tok);
-        else reject(err ?? new TurnstileBlockedError());
+        else reject(err ?? new TurnstileChallengeError());
       };
       const onAbort = () => done(undefined, new DOMException('Aborted', 'AbortError'));
-      const timer = setTimeout(() => done(undefined, new TurnstileBlockedError()), EXEC_TIMEOUT_MS);
+      const timer = setTimeout(() => done(undefined, new TurnstileChallengeError('timeout')), EXEC_TIMEOUT_MS);
       signal.addEventListener('abort', onAbort, { once: true });
 
       this.pendingResolve = tok => done(tok);
       this.pendingReject = err => done(undefined, err);
 
       try {
-        api.execute(widgetId);
+        if (this.widgetId === null) {
+          this.widgetId = this.renderWidget(api);
+        } else {
+          try {
+            api.reset(this.widgetId);
+          } catch {
+            try { api.remove(this.widgetId); } catch { /* ignore */ }
+            this.widgetId = this.renderWidget(api);
+          }
+        }
+        api.execute(this.widgetId);
       } catch {
-        done(undefined, new TurnstileBlockedError());
+        this.widgetId = null;
+        done(undefined, new TurnstileChallengeError());
       }
     });
   }

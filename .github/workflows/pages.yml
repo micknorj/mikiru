@@ -75,15 +75,33 @@ jobs:
               throw new Error(`Worker CORS preflight failed at ${base.origin}/api/chat (status ${preflight.status}, acao=${preflight.headers.get("access-control-allow-origin")}).`);
             }
             const allowHeaders = (preflight.headers.get("access-control-allow-headers") || "").toLowerCase();
-            if ((process.env.VITE_TURNSTILE_SITE_KEY || "").trim() && !allowHeaders.includes("x-turnstile-token")) {
+            const siteKey = (process.env.VITE_TURNSTILE_SITE_KEY || "").trim();
+            if (siteKey && !/^[A-Za-z0-9_-]{10,128}$/.test(siteKey)) {
+              throw new Error("MIKIRU_TURNSTILE_SITE_KEY has an invalid format (check for accidental quotes or whitespace).");
+            }
+            if (siteKey && !allowHeaders.includes("x-turnstile-token")) {
               throw new Error(`MIKIRU_TURNSTILE_SITE_KEY is set, but ${base.origin} does not allow x-turnstile-token in CORS preflight. Redeploy the v0.2.0 Worker first.`);
+            }
+
+            const probe = await fetch(new URL("api/chat", base), {
+              method: "POST",
+              headers: { Origin: origin, "Content-Type": "application/json" },
+              body: "{}",
+            });
+            let probeCode = "";
+            try {
+              const parsed = await probe.json();
+              probeCode = parsed?.error?.code || "";
+            } catch { /* ignore non-JSON */ }
+            if (probe.status === 403 && probeCode === "TURNSTILE_FAILED" && !siteKey) {
+              throw new Error(`Worker at ${base.origin} requires Turnstile (403 TURNSTILE_FAILED), but GitHub Actions Variable MIKIRU_TURNSTILE_SITE_KEY is empty. Add your public Turnstile Site Key under Settings -> Secrets and variables -> Actions -> Variables (not Secrets).`);
             }
 
             const art = await fetch(new URL("api/art/mikiru", base), { method: "HEAD", headers: { Origin: origin } });
             if (art.status !== 200 || !(art.headers.get("content-type") || "").startsWith("image/webp")) {
               throw new Error(`Worker artwork check failed at ${base.origin}/api/art/mikiru (status ${art.status}, content-type=${art.headers.get("content-type")}).`);
             }
-            console.log(`Worker preflight passed for ${base.origin} (Turnstile frontend=${Boolean((process.env.VITE_TURNSTILE_SITE_KEY || "").trim())}).`);
+            console.log(`Worker preflight passed for ${base.origin} (Turnstile frontend=${Boolean(siteKey)}).`);
           '
       - run: npm run build
       - uses: actions/upload-pages-artifact@v5

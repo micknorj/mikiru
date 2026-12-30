@@ -236,11 +236,13 @@ function render(): void {
     resetting: !!c?.resetting,
   });
 
+  const composerError = pending?.status === 'failed' && c?.errorKind === 'request' ? '' : (c?.error ?? '');
+
   composer.update({
     disabled: !!c?.resetting,
     canSend: canSendMessage(),
     inFlight,
-    statusText: fatal || c?.error || backendWarning || warning,
+    statusText: fatal || composerError || backendWarning || warning,
   });
 }
 
