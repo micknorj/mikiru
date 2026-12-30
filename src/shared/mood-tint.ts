@@ -1,3 +1,4 @@
+import { DEFAULT_CHARACTER_ID, type CharacterId } from './characters.ts';
 import { MOOD_BASELINE } from './config.ts';
 import type { MoodState } from './contracts.ts';
 
@@ -13,8 +14,12 @@ export type MoodGlowPalette = {
 };
 
 // Subtle, restrained perimeter veil stops (accent touch only; never dominant page color).
-const TONE_PALETTES: Record<MoodGlowTone, readonly [string, string, string]> = {
-  baseline: ['#c89b8b', '#9f7b72', '#d7b5a6'],
+const BASELINE_STOPS: Record<CharacterId, readonly [string, string, string]> = {
+  mikiru: ['#c89b8b', '#9f7b72', '#d7b5a6'],
+  marin: ['#ef919f', '#b87686', '#f6d0a3'],
+};
+
+const TONE_PALETTES: Record<MoodChannel, readonly [string, string, string]> = {
   positive: ['#e0a96d', '#d98a6c', '#e6c38d'],
   irritation: ['#c86b58', '#a64d47', '#d88b6a'],
   sadness: ['#6c86a8', '#5c6f94', '#8aa3be'],
@@ -27,12 +32,16 @@ const TONE_PALETTES: Record<MoodGlowTone, readonly [string, string, string]> = {
 const ACTIVATION_DELTA = 8;
 
 /**
- * Computes a subtle perimeter veil tint from Mikiru's decayed mood at the end
- * of the previous turn. Stays neutral at baseline and never overrides intimate-evening.
+ * Computes a subtle perimeter veil tint from the active character's decayed mood
+ * at the end of the previous turn. Stays neutral at baseline and never overrides
+ * the locked dark ground.
  */
-export function moodGlowFromState(mood: MoodState | null | undefined): MoodGlowPalette {
+export function moodGlowFromState(
+  mood: MoodState | null | undefined,
+  characterId: CharacterId = DEFAULT_CHARACTER_ID,
+): MoodGlowPalette {
   if (!mood) {
-    const [stopA, stopB, stopC] = TONE_PALETTES.baseline;
+    const [stopA, stopB, stopC] = BASELINE_STOPS[characterId];
     return { tone: 'baseline', intensity: 0.38, stopA, stopB, stopC };
   }
 
@@ -47,8 +56,8 @@ export function moodGlowFromState(mood: MoodState | null | undefined): MoodGlowP
     }
   }
 
-  if (maxDelta < ACTIVATION_DELTA) {
-    const [stopA, stopB, stopC] = TONE_PALETTES.baseline;
+  if (maxDelta < ACTIVATION_DELTA || dominant === 'baseline') {
+    const [stopA, stopB, stopC] = BASELINE_STOPS[characterId];
     return { tone: 'baseline', intensity: 0.38, stopA, stopB, stopC };
   }
 

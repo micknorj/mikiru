@@ -1,3 +1,4 @@
+import { CHARACTER_IDS, DEFAULT_CHARACTER_ID, type CharacterId } from '../shared/characters.ts';
 import { Core } from './core.ts';
 import { modelConfig, PRIVATE_LIMITS } from './config.ts';
 import { Failure } from './errors.ts';
@@ -35,11 +36,33 @@ type CreateWorkerOptions = {
   guard?: RateConcurrencyGuard;
 };
 
-const CHARACTER_ASSET_PATHS: Record<CharacterArtSize, string> = {
-  sm: '/mikiru-sm.webp',
-  md: '/mikiru-md.webp',
-  lg: '/mikiru-lg.webp',
+const CHARACTER_ASSET_PATHS: Record<CharacterId, Record<CharacterArtSize | 'default', string>> = {
+  mikiru: {
+    sm: '/mikiru-sm.webp',
+    md: '/mikiru-md.webp',
+    lg: '/mikiru-lg.webp',
+    default: '/mikiru.webp',
+  },
+  marin: {
+    sm: '/marin-sm.webp',
+    md: '/marin-md.webp',
+    lg: '/marin-lg.webp',
+    default: '/marin.webp',
+  },
 };
+
+function normalizeRuntimes(runtimes: string | Record<CharacterId, string>): Record<CharacterId, string> {
+  const encoder = new TextEncoder();
+  if (typeof runtimes === 'string') {
+    const validated = validateRuntime(encoder.encode(runtimes));
+    return { mikiru: validated, marin: validated };
+  }
+  const out = {} as Record<CharacterId, string>;
+  for (const id of CHARACTER_IDS) {
+    out[id] = validateRuntime(encoder.encode(runtimes[id]));
+  }
+  return out;
+}
 
 async function fetchValidatedWebp(
   assets: NonNullable<WorkerEnv['ASSETS']>,
@@ -64,27 +87,28 @@ async function fetchValidatedWebp(
   return asset;
 }
 
-// The deployment entry injects a private Text module. Public builds contain only this factory.
-export function createWorker(runtime: string, options: CreateWorkerOptions = {}) {
-  const privateRuntime = validateRuntime(new TextEncoder().encode(runtime));
+// The deployment entry injects private Text modules per character. Public builds contain only this factory.
+export function createWorker(runtimes: string | Record<CharacterId, string>, options: CreateWorkerOptions = {}) {
+  const privateRuntimes = normalizeRuntimes(runtimes);
   const sharedGuard = options.guard ?? new RateConcurrencyGuard();
 
   return {
     async fetch(request: Request, env: WorkerEnv): Promise<Response> {
       const content: PrivateContent = {
-        async runtime(signal) {
+        async runtime(signal, characterId = DEFAULT_CHARACTER_ID) {
           signal.throwIfAborted();
-          return privateRuntime;
+          return privateRuntimes[characterId];
         },
-        async artwork(signal, size) {
+        async artwork(signal, size, characterId = DEFAULT_CHARACTER_ID) {
           signal.throwIfAborted();
           if (!env.ASSETS) return null;
           // Always address fixed allowlisted assets; request paths never reach the binding directly.
+          const paths = CHARACTER_ASSET_PATHS[characterId];
           if (size) {
-            const sized = await fetchValidatedWebp(env.ASSETS, request.url, CHARACTER_ASSET_PATHS[size], signal);
+            const sized = await fetchValidatedWebp(env.ASSETS, request.url, paths[size], signal);
             if (sized) return sized;
           }
-          return await fetchValidatedWebp(env.ASSETS, request.url, '/mikiru.webp', signal);
+          return await fetchValidatedWebp(env.ASSETS, request.url, paths.default, signal);
         },
         async sceneArtwork(name, signal) {
           signal.throwIfAborted();

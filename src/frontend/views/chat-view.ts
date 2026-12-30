@@ -1,3 +1,4 @@
+import type { CharacterProfile } from '../../shared/characters.ts';
 import type { CommittedTurn, Snapshot } from '../../shared/contracts.ts';
 import type { MoodGlowPalette } from '../../shared/mood-tint.ts';
 import type { PendingMessage, PendingStatus, SleepNotice } from '../pending.ts';
@@ -8,6 +9,12 @@ import { button, node, svgIcon } from './dom.ts';
 export type BackgroundActivity = 'idle' | 'active' | 'settling';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const ACTIVITY_PLAYBACK_RATE: Record<BackgroundActivity, number> = {
+  idle: 1,
+  active: 2.15,
+  settling: 1.25,
+};
 
 // Margin-only starlight pinpoints (outer left, outer right, and quiet top band — clear of center reading column).
 const STAR_GROUPS: ReadonlyArray<{
@@ -54,32 +61,50 @@ const STAR_GROUPS: ReadonlyArray<{
 
 // Whisper-soft outer-margin dust motes (pure CSS translate3d + opacity, zero main-thread RAF).
 const EDGE_MOTES: ReadonlyArray<{ left: string; top: string; size: number; duration: number; delay: number }> = [
-  { left: '5%', top: '76%', size: 8, duration: 22, delay: -4 },
-  { left: '11%', top: '54%', size: 6, duration: 26, delay: -12 },
-  { left: '8%', top: '32%', size: 7, duration: 20, delay: -8 },
-  { left: '14%', top: '86%', size: 5, duration: 24, delay: -17 },
-  { left: '87%', top: '72%', size: 8, duration: 23, delay: -6 },
-  { left: '93%', top: '48%', size: 6, duration: 27, delay: -15 },
-  { left: '89%', top: '28%', size: 7, duration: 19, delay: -10 },
-  { left: '94%', top: '82%', size: 6, duration: 25, delay: -2 },
-  { left: '84%', top: '18%', size: 5, duration: 28, delay: -19 },
+  { left: '5%', top: '76%', size: 8, duration: 24, delay: -4 },
+  { left: '11%', top: '54%', size: 6, duration: 28, delay: -12 },
+  { left: '8%', top: '32%', size: 7, duration: 22, delay: -8 },
+  { left: '14%', top: '86%', size: 5, duration: 26, delay: -17 },
+  { left: '87%', top: '72%', size: 8, duration: 25, delay: -6 },
+  { left: '93%', top: '48%', size: 6, duration: 29, delay: -15 },
+  { left: '89%', top: '28%', size: 7, duration: 21, delay: -10 },
+  { left: '94%', top: '82%', size: 6, duration: 27, delay: -2 },
+  { left: '84%', top: '18%', size: 5, duration: 31, delay: -19 },
 ];
 
+const TWILIGHT_LENS_ORBS = [
+  'ambience-orb ambience-orb-1',
+  'ambience-orb ambience-orb-2',
+  'ambience-orb ambience-orb-3',
+  'ambience-orb ambience-orb-4',
+] as const;
+
 /**
- * Feather-light GPU-composited `05-twilight-framing-veil` backdrop.
- * Zero `<canvas>` and zero main-thread `requestAnimationFrame` loop.
+ * Feather-light GPU-composited Twilight Lens Waves backdrop (refined Glow 08):
+ * deeply feathered atmospheric perimeter waves (zero spinning circles, zero sharp ring lines,
+ * zero <canvas>, zero main-thread RAF; strictly 2 top/bottom glows on mobile).
  */
-function buildTwilightFramingVeil(apiBase: URL | null): HTMLDivElement {
+function buildTwilightLensBackdrop(apiBase: URL | null): HTMLDivElement {
   const ambience = node('div', 'chat-ambience');
   ambience.setAttribute('aria-hidden', 'true');
   ambience.dataset.bgActivity = 'idle';
   ambience.dataset.moodTone = 'baseline';
 
-  const meshA = node('div', 'ambience-mesh ambience-mesh-a');
-  const meshB = node('div', 'ambience-mesh ambience-mesh-b');
+  const orbsStage = node('div', 'ambience-orbs');
+  for (const cls of TWILIGHT_LENS_ORBS) {
+    const orb = node('div', cls);
+    const core = node('div', 'orb-lens-core');
+    const wave = node('div', 'orb-lens-wave');
+    orb.append(core, wave);
+    orbsStage.append(orb);
+  }
+
+  // Polychromatic mood-tinted twilight lenses that swell on send & exhale on settle.
   const moodWrap = node('div', 'ambience-mood-wrap');
-  const meshMood = node('div', 'ambience-mesh ambience-mesh-mood');
-  moodWrap.append(meshMood);
+  const moodOrbA = node('div', 'ambience-mood-orb ambience-mood-orb-a');
+  const moodOrbB = node('div', 'ambience-mood-orb ambience-mood-orb-b');
+  moodWrap.append(moodOrbA, moodOrbB);
+
   const centerVignette = node('div', 'ambience-center-vignette');
 
   const starsSvg = document.createElementNS(SVG_NS, 'svg');
@@ -115,30 +140,31 @@ function buildTwilightFramingVeil(apiBase: URL | null): HTMLDivElement {
     motesWrap.append(mote);
   }
 
-  ambience.append(meshA, meshB, moodWrap, centerVignette, starsSvg, motesWrap);
+  ambience.append(orbsStage, moodWrap, centerVignette, starsSvg, motesWrap);
   attachOptionalSceneArt(ambience, apiBase, 'backdrop');
   return ambience;
 }
 
-function statusLabelForPending(status: Exclude<PendingStatus, 'failed'>): string {
+function statusLabelForPending(status: Exclude<PendingStatus, 'failed'>, characterName: string): string {
   switch (status) {
     case 'waiting_for_lock':
       return 'Waiting for another tab…';
     case 'compacting':
       return 'Organizing memory…';
     case 'sending':
-      return 'Mikiru is typing…';
+      return `${characterName} is typing…`;
   }
 }
 
 function createMessageRow(
-  speaker: 'You' | 'Mikiru',
+  role: 'user' | 'assistant',
+  speaker: string,
   text: string,
   timestamp: string,
   extraClass = '',
   read = false,
 ): HTMLElement {
-  const row = node('article', `message ${speaker === 'You' ? 'user-message' : 'mikiru-message'}${extraClass ? ` ${extraClass}` : ''}`);
+  const row = node('article', `message ${role === 'user' ? 'user-message' : 'mikiru-message'}${extraClass ? ` ${extraClass}` : ''}`);
   const header = node('div', 'message-meta');
   header.append(node('strong', 'message-speaker', speaker));
   const time = node('time', 'message-time', new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
@@ -211,6 +237,7 @@ type ChatView = {
   setBackgroundGlow(glow: MoodGlowPalette, activity: BackgroundActivity): void;
   dispose(): void;
   update(options: {
+    character: CharacterProfile;
     state: Snapshot | null;
     pending: PendingMessage | null;
     sleepNotice: SleepNotice | null;
@@ -225,6 +252,7 @@ type ChatView = {
 const REPLY_REVEAL_MS = 320;
 
 export function createChatView(
+  initialCharacter: CharacterProfile,
   composer: Composer,
   apiBase: URL | null,
   handlers: {
@@ -239,7 +267,7 @@ export function createChatView(
   const element = node('section', 'chat');
   element.hidden = true;
 
-  const ambience = buildTwilightFramingVeil(apiBase);
+  const ambience = buildTwilightLensBackdrop(apiBase);
 
   const syncVisibility = () => {
     document.documentElement.dataset.pageHidden = document.hidden ? 'true' : 'false';
@@ -249,8 +277,8 @@ export function createChatView(
 
   const header = node('header', 'chat-header');
   const titleHeading = node('h1');
-  const home = button('brand brand-home', 'Mikiru');
-  home.setAttribute('aria-label', 'Mikiru Home');
+  const home = button('brand brand-home', initialCharacter.displayName);
+  home.setAttribute('aria-label', `${initialCharacter.displayName} Home`);
   home.onclick = handlers.onHome;
   titleHeading.append(home);
 
@@ -291,7 +319,7 @@ export function createChatView(
   transcript.append(olderWrap, committedList, transientList, sleepStatus);
   element.append(header, transcript, composer.element);
 
-  let renderedInstanceId = '';
+  let renderedInstanceKey = '';
   const committedNodes = new Map<string, [HTMLElement, HTMLElement]>();
   let committedOrder: string[] = [];
 
@@ -299,6 +327,27 @@ export function createChatView(
   let pendingUserNode: HTMLElement | null = null;
   let typingState: { row: HTMLDivElement; labelEl: HTMLSpanElement } | null = null;
   let failedState: { row: HTMLElement; messageEl: HTMLParagraphElement; retryBtn: HTMLButtonElement; editBtn: HTMLButtonElement } | null = null;
+  let lastGlowActivity: BackgroundActivity | null = null;
+
+  const syncLensPlaybackRate = (activity: BackgroundActivity) => {
+    if (lastGlowActivity === activity) return;
+    lastGlowActivity = activity;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (typeof ambience.getAnimations !== 'function') return;
+    const rate = ACTIVITY_PLAYBACK_RATE[activity];
+    for (const anim of ambience.getAnimations({ subtree: true })) {
+      if (anim instanceof CSSAnimation && typeof anim.updatePlaybackRate === 'function') {
+        const target = anim.effect instanceof KeyframeEffect ? anim.effect.target : null;
+        if (target instanceof Element && (
+          target.classList.contains('ambience-orb') ||
+          target.classList.contains('orb-lens-wave') ||
+          target.classList.contains('ambience-mood-orb')
+        )) {
+          anim.updatePlaybackRate(rate);
+        }
+      }
+    }
+  };
 
   const animateEntry = (el: HTMLElement, duration = 140): Animation | null => {
     if (element.hidden || matchMedia('(prefers-reduced-motion: reduce)').matches) return null;
@@ -325,9 +374,9 @@ export function createChatView(
     void anim.finished.then(finish, finish);
   };
 
-  const syncCommittedTurns = (instanceId: string, turns: CommittedTurn[]) => {
-    if (instanceId !== renderedInstanceId) {
-      renderedInstanceId = instanceId;
+  const syncCommittedTurns = (instanceKey: string, speakerName: string, turns: CommittedTurn[]) => {
+    if (instanceKey !== renderedInstanceKey) {
+      renderedInstanceKey = instanceKey;
       committedNodes.clear();
       committedOrder = [];
       committedList.replaceChildren();
@@ -355,8 +404,8 @@ export function createChatView(
       for (let i = committedOrder.length; i < turns.length; i++) {
         const turn = turns[i]!;
         const pair: [HTMLElement, HTMLElement] = [
-          createMessageRow('You', turn.user.text, turn.user.createdAt, '', true),
-          createMessageRow('Mikiru', turn.assistant.text, turn.assistant.createdAt),
+          createMessageRow('user', 'You', turn.user.text, turn.user.createdAt, '', true),
+          createMessageRow('assistant', speakerName, turn.assistant.text, turn.assistant.createdAt),
         ];
         committedNodes.set(turn.turnId, pair);
         fragment.append(pair[0], pair[1]);
@@ -373,8 +422,8 @@ export function createChatView(
       for (let i = 0; i < prependOffset; i++) {
         const turn = turns[i]!;
         const pair: [HTMLElement, HTMLElement] = [
-          createMessageRow('You', turn.user.text, turn.user.createdAt, '', true),
-          createMessageRow('Mikiru', turn.assistant.text, turn.assistant.createdAt),
+          createMessageRow('user', 'You', turn.user.text, turn.user.createdAt, '', true),
+          createMessageRow('assistant', speakerName, turn.assistant.text, turn.assistant.createdAt),
         ];
         committedNodes.set(turn.turnId, pair);
         fragment.append(pair[0], pair[1]);
@@ -397,8 +446,8 @@ export function createChatView(
       let pair = committedNodes.get(turn.turnId);
       if (!pair) {
         pair = [
-          createMessageRow('You', turn.user.text, turn.user.createdAt, '', true),
-          createMessageRow('Mikiru', turn.assistant.text, turn.assistant.createdAt),
+          createMessageRow('user', 'You', turn.user.text, turn.user.createdAt, '', true),
+          createMessageRow('assistant', speakerName, turn.assistant.text, turn.assistant.createdAt),
         ];
         committedNodes.set(turn.turnId, pair);
       }
@@ -411,7 +460,13 @@ export function createChatView(
     return { appended: turns.length > 0, prepended: false };
   };
 
-  const syncPending = (pending: PendingMessage | null, error: string, online: boolean, resetting: boolean) => {
+  const syncPending = (
+    characterName: string,
+    pending: PendingMessage | null,
+    error: string,
+    online: boolean,
+    resetting: boolean,
+  ) => {
     if (!pending) {
       if (pendingRowId) {
         pendingRowId = '';
@@ -426,7 +481,7 @@ export function createChatView(
     let changed = false;
     if (pending.localId !== pendingRowId) {
       pendingRowId = pending.localId;
-      pendingUserNode = createMessageRow('You', pending.text, pending.createdAt, 'pending-message');
+      pendingUserNode = createMessageRow('user', 'You', pending.text, pending.createdAt, 'pending-message');
       typingState = null;
       failedState = null;
       transientList.replaceChildren(pendingUserNode);
@@ -455,7 +510,7 @@ export function createChatView(
         failedState = null;
         changed = true;
       }
-      const label = statusLabelForPending(pending.status);
+      const label = statusLabelForPending(pending.status, characterName);
       if (!typingState) {
         typingState = createTypingRow(label);
         transientList.append(typingState.row);
@@ -480,11 +535,14 @@ export function createChatView(
       ambience.style.setProperty('--mood-glow-b', glow.stopB);
       ambience.style.setProperty('--mood-glow-c', glow.stopC);
       ambience.style.setProperty('--mood-glow-intensity', String(glow.intensity));
+      syncLensPlaybackRate(activity);
     },
     dispose() {
       document.removeEventListener('visibilitychange', syncVisibility);
     },
-    update({ state, pending, sleepNotice, hasOlderTurns, loadingOlder, error, online, resetting }) {
+    update({ character, state, pending, sleepNotice, hasOlderTurns, loadingOlder, error, online, resetting }) {
+      home.textContent = character.displayName;
+      home.setAttribute('aria-label', `${character.displayName} Home`);
       offline.hidden = online;
       const nearBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 96;
 
@@ -492,8 +550,9 @@ export function createChatView(
       olderButton.disabled = loadingOlder || resetting;
       olderButton.textContent = loadingOlder ? 'Loading earlier messages…' : 'Load earlier messages';
 
-      const { appended, prepended } = syncCommittedTurns(state?.meta.instanceId ?? '', state?.turns ?? []);
-      const pendingChanged = syncPending(pending, error, online, resetting);
+      const instanceKey = state ? `${character.id}:${state.meta.instanceId}` : `${character.id}:empty`;
+      const { appended, prepended } = syncCommittedTurns(instanceKey, character.displayName, state?.turns ?? []);
+      const pendingChanged = syncPending(character.displayName, pending, error, online, resetting);
 
       const effectiveSleepText = sleepNotice?.message ?? '';
       sleepStatus.textContent = effectiveSleepText;

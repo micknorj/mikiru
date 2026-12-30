@@ -248,3 +248,26 @@ test('chat and compaction use request-local memory IDs and return canonical oper
   assert.deepEqual(compacted.memoryOps, result.acceptedStatePatch.memoryOps);
   assert.equal(calls[1]!.messages.map(m => m.content).join('').includes('PRIVATE_TEST_RUNTIME'), false);
 });
+
+test('multi-character routing loads character-specific runtime/name and rejects unknown characterId', async () => {
+  const calls: CompletionInput[] = [];
+  const runtimes = { mikiru: 'RUNTIME_MIKIRU', marin: 'RUNTIME_MARIN' };
+  const c = new Core(
+    { async complete(input) { calls.push(input); return { text: JSON.stringify({ reply: 'Hiii!', ...proposal }) }; } },
+    {
+      runtime: async (_signal, id = 'mikiru') => runtimes[id],
+      artwork: async () => null,
+    },
+  );
+  const marinReq = request(snapshot('marin'), 'Hey Marin!');
+  await c.chat(marinReq, new AbortController().signal);
+  const systemMsg = calls[0]!.messages[0]!.content;
+  assert.match(systemMsg, /RUNTIME_MARIN/);
+  assert.match(systemMsg, /reply is natural Marin dialogue/);
+  assert.match(systemMsg, /during Marin's sleep hours/);
+  assert.equal(systemMsg.includes('RUNTIME_MIKIRU'), false);
+
+  const handle = createHandler(c, 'https://micknorj.github.io');
+  assert.equal((await handle(event({ ...marinReq, characterId: 'unknown' }))).status, 400);
+  assert.equal((await handle(event(undefined, { path: '/api/art/unknown', method: 'GET' }))).status, 404);
+});

@@ -1,3 +1,4 @@
+import { isCharacterId, type CharacterId } from '../shared/characters.ts';
 import { Core } from './core.ts';
 import { Failure } from './errors.ts';
 import { REQUEST_TIMEOUT_MS } from './config.ts';
@@ -50,7 +51,9 @@ export function createHandler(core: Core, allowedOrigin: string, options: Handle
       const { method } = request;
       const url = new URL(request.url);
       const route = url.pathname;
-      const isCharacterArt = route === '/api/art/mikiru';
+      const charArtMatch = /^\/api\/art\/([a-z0-9-]+)$/.exec(route);
+      const characterArtId: CharacterId | null = charArtMatch && isCharacterId(charArtMatch[1]) ? charArtMatch[1] : null;
+      const isCharacterArt = characterArtId !== null;
       const sceneMatch = /^\/api\/art\/scene\/([a-z0-9-]+)$/.exec(route);
       const isSceneArt = sceneMatch !== null && SCENE_ART_NAME.test(sceneMatch[1]!);
       const isArt = isCharacterArt || isSceneArt;
@@ -70,7 +73,7 @@ export function createHandler(core: Core, allowedOrigin: string, options: Handle
       if (isArt) {
         if (!['GET', 'HEAD'].includes(method)) throw new Failure('INVALID_REQUEST', 405);
         const art = isCharacterArt
-          ? await core.content.artwork(signal, parseArtSize(url))
+          ? await core.content.artwork(signal, parseArtSize(url), characterArtId)
           : await (core.content.sceneArtwork?.(sceneMatch![1]!, signal) ?? Promise.resolve(null));
         if (!art) throw new Failure('INVALID_REQUEST', 404);
         headers.set('Content-Type', 'image/webp');

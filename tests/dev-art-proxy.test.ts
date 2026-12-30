@@ -54,11 +54,24 @@ test('dev Cloudflare art proxy sends production Origin server-side, caches in RA
   const fixtureFallback = createDevArtworkResolver({
     mode: 'cloudflare',
     localAssetsDir: resolve(localDir, 'nonexistent'),
+    privateDir: null,
     log: () => {},
     fetcher: async () => { throw new TypeError('offline'); },
   });
   const fromFixture = await fixtureFallback.resolveCharacter('sm');
   assert.equal(fromFixture.headers.get('x-mikiru-art-source'), 'fixture');
+
+  // Marin falls back cleanly to local assets when Cloudflare returns 404 for /api/art/marin.
+  await writeFile(resolve(localDir, 'marin.webp'), artworkFixture);
+  const marinFallback = createDevArtworkResolver({
+    mode: 'cloudflare',
+    localAssetsDir: localDir,
+    privateDir: null,
+    log: () => {},
+    fetcher: async () => new Response(null, { status: 404 }),
+  });
+  const marinLocal = await marinFallback.resolveCharacter('md', undefined, 'marin');
+  assert.equal(marinLocal.headers.get('x-mikiru-art-source'), 'local');
 
   // Fixture mode makes zero outbound requests.
   let outboundCalls = 0;
@@ -72,7 +85,7 @@ test('dev Cloudflare art proxy sends production Origin server-side, caches in RA
   assert.equal(outboundCalls, 0);
 });
 
-test('startDevFixtureServer exposes CORS + X-Mikiru-Art-Source for 127.0.0.1 dev origin and supports size aliases', async () => {
+test('startDevFixtureServer exposes dynamic loopback CORS + X-Mikiru-Art-Source for 127.0.0.1/localhost ports and rejects non-loopback origins', async () => {
   const server = await startDevFixtureServer({
     port: 0,
     origin: 'http://127.0.0.1:5173',
@@ -85,14 +98,21 @@ test('startDevFixtureServer exposes CORS + X-Mikiru-Art-Source for 127.0.0.1 dev
     }),
   });
   try {
-    const resp = await fetch(new URL('api/art/mikiru-md', server.url), {
-      headers: { Origin: 'http://127.0.0.1:5173' },
+    for (const devOrigin of ['http://127.0.0.1:5173', 'http://127.0.0.1:5174', 'http://localhost:5175']) {
+      const resp = await fetch(new URL('api/art/mikiru-md', server.url), {
+        headers: { Origin: devOrigin },
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get('access-control-allow-origin'), devOrigin);
+      assert.equal(resp.headers.get('x-mikiru-art-source'), 'cloudflare');
+      assert.equal(resp.headers.get('content-type'), 'image/webp');
+      await resp.body?.cancel();
+    }
+    const denied = await fetch(new URL('api/art/mikiru', server.url), {
+      headers: { Origin: 'https://evil.example' },
     });
-    assert.equal(resp.status, 200);
-    assert.equal(resp.headers.get('access-control-allow-origin'), 'http://127.0.0.1:5173');
-    assert.equal(resp.headers.get('x-mikiru-art-source'), 'cloudflare');
-    assert.equal(resp.headers.get('content-type'), 'image/webp');
-    await resp.body?.cancel();
+    assert.equal(denied.status, 403);
+    await denied.body?.cancel();
   } finally {
     await server.close();
   }
@@ -100,11 +120,13 @@ test('startDevFixtureServer exposes CORS + X-Mikiru-Art-Source for 127.0.0.1 dev
 
 test('diagnoseBackendConfig reports exact missing env key names and private files without leaking secret values', async () => {
   const missingAll = await diagnoseBackendConfig({}, async () => false);
-  assert.equal(missingAll.length, 4);
+  assert.equal(missingAll.length, 6);
   assert.ok(missingAll.some((m: string) => m.includes('GROQ_API_KEY')));
   assert.ok(missingAll.some((m: string) => m.includes('TURNSTILE_SECRET_KEY')));
-  assert.ok(missingAll.some((m: string) => m.includes('.private/runtime-compact.md')));
+  assert.ok(missingAll.some((m: string) => m.includes('.private/spec-mikiru.md')));
+  assert.ok(missingAll.some((m: string) => m.includes('.private/spec-marin.md')));
   assert.ok(missingAll.some((m: string) => m.includes('.private/character.webp')));
+  assert.ok(missingAll.some((m: string) => m.includes('.private/marin.webp')));
 
   const missingTurnstile = await diagnoseBackendConfig(
     { GROQ_API_KEY: 'SUPER_SECRET_SHOULD_NEVER_PRINT' },

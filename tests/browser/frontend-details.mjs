@@ -17,10 +17,12 @@ try {
       await page.goto(base);
       await page.getByRole('button', { name: 'Start chatting' }).click();
 
-      // Verify shared dialog.about opens, closes on Escape/Close, and uses system sans.
+      // Verify shared dialog.about opens without visible "About Mikiru" heading, uses aria-label="About" & system sans.
       await page.getByRole('button', { name: 'About Mikiru' }).click();
-      const headingFont = await page.locator('dialog.about h2').evaluate(el => getComputedStyle(el).fontFamily);
-      assert.doesNotMatch(headingFont, /Georgia|monospace/i);
+      assert.equal(await page.locator('dialog.about h2').count(), 0);
+      assert.equal(await page.locator('dialog.about').getAttribute('aria-label'), 'About');
+      const bodyFont = await page.locator('dialog.about p').first().evaluate(el => getComputedStyle(el).fontFamily);
+      assert.doesNotMatch(bodyFont, /Georgia|monospace/i);
       await page.getByRole('button', { name: 'Close', exact: true }).click();
       await page.getByRole('dialog').waitFor({ state: 'hidden' });
 
@@ -36,16 +38,52 @@ try {
       const menu = page.getByRole('menu', { name: 'Chat options' });
       await menu.waitFor();
       const sceneItem = page.getByRole('menuitemcheckbox', { name: 'Scene Detail' });
+      assert.equal(await sceneItem.locator('.options-state-chip').count(), 0, 'zero On/Off pill chip');
+      assert.equal(await sceneItem.locator('.options-checkbox').count(), 1, 'shared-design tickbox renders');
       assert.equal(await sceneItem.getAttribute('aria-checked'), 'false');
+      assert.equal(await sceneItem.locator('.options-checkbox-tick').evaluate(el => getComputedStyle(el).opacity), '0');
       await sceneItem.click();
       assert.equal(await sceneItem.getAttribute('aria-checked'), 'true');
+      assert.equal(await sceneItem.evaluate(el => el.classList.contains('is-checked')), true);
       assert.equal(await menu.isVisible(), true, 'toggling Scene Detail does not abruptly close menu');
       await page.keyboard.press('Escape');
       assert.equal(await menu.isVisible(), false);
       assert.equal(await optionsBtn.evaluate(el => el === document.activeElement), true, 'Escape restores focus to options trigger');
 
-      // Reopen menu, navigate with ArrowDown, open Reset dialog (never instant reset).
+      // Send one turn with Scene Detail On and verify sceneDetail: true reaches /api/chat and visibly changes reply.
+      let seenSceneDetail = null;
+      page.on('request', req => {
+        if (req.url().includes('/api/chat') && req.method() === 'POST') {
+          try { seenSceneDetail = req.postDataJSON().sceneDetail; } catch { /* ignore */ }
+        }
+      });
+      await page.getByRole('textbox', { name: 'Message' }).fill('Verify Scene Detail live');
+      await sendBtn.click();
+      await page.locator('.mikiru-message').first().waitFor();
+      assert.equal(seenSceneDetail, true, 'POST /api/chat includes sceneDetail: true');
+      assert.match(await page.locator('.mikiru-message .message-text').first().innerText(), /Scene Detail On/);
+
+      // Reload and confirm Scene Detail stays persisted as On.
+      await page.reload();
+      await page.locator('.mikiru-message').first().waitFor();
       await optionsBtn.click();
+      assert.equal(await page.getByRole('menuitemcheckbox', { name: 'Scene Detail' }).getAttribute('aria-checked'), 'true');
+      await page.keyboard.press('Escape');
+
+      // Confirm Landing has zero character switcher button (hidden strictly inside Chat options menu).
+      assert.equal(await page.getByRole('button', { name: /Switch Character/i }).count(), 0);
+
+      // Reopen menu, navigate with ArrowDown to Switch Character, open/close switcher dialog,
+      // then navigate to Reset Mikiru… and open Reset dialog (never instant reset).
+      await optionsBtn.click();
+      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('Enter');
+      await page.locator('dialog.character-dialog[open]').waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('dialog.character-dialog').waitFor({ state: 'hidden' });
+
+      await optionsBtn.click();
+      await page.keyboard.press('ArrowDown');
       await page.keyboard.press('ArrowDown');
       await page.keyboard.press('Enter');
       await page.getByRole('button', { name: 'Cancel', exact: true }).waitFor();

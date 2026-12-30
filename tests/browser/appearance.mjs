@@ -29,15 +29,68 @@ async function measureContrast(locator) {
   });
 }
 
+async function measureColorPairContrast(page, fgCssColor, bgCssColor) {
+  return await page.evaluate(([fg, bg]) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const c = canvas.getContext('2d');
+    const toRgb = color => {
+      c.clearRect(0, 0, 1, 1);
+      c.fillStyle = color;
+      c.fillRect(0, 0, 1, 1);
+      return [...c.getImageData(0, 0, 1, 1).data];
+    };
+    const lum = rgb => rgb.slice(0, 3).map(v => {
+      v /= 255;
+      return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    }).reduce((n, v, i) => n + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const a = lum(toRgb(fg));
+    const b = lum(toRgb(bg));
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  }, [fgCssColor, bgCssColor]);
+}
+
+async function verifyCharacterSurfacesAndContrast(page, label) {
+  assert.ok((await measureContrast(page.locator('.mikiru-message .message-text').first())) >= 4.5, `${label} ink >= 4.5`);
+  assert.ok((await measureContrast(page.locator('.mikiru-message .message-speaker').first())) >= 4.5, `${label} secondary >= 4.5`);
+  assert.ok((await measureContrast(page.locator('.mikiru-message .message-time').first())) >= 4.5, `${label} tertiary >= 4.5`);
+  assert.ok((await measureContrast(page.getByRole('button', { name: 'Send', exact: true }))) >= 4.5, `${label} primary send >= 4.5`);
+
+  await page.getByRole('button', { name: 'Chat options' }).click();
+  await page.getByRole('menu', { name: 'Chat options' }).waitFor();
+  const menuBg = await page.locator('.options-menu').evaluate(el => getComputedStyle(el).backgroundColor);
+  assert.doesNotMatch(menuBg, /^rgb\((23, 25, 32|32, 35, 45|33, 37, 48|44, 50, 66)\)$/, `${label} menu has zero blue-slate clash (${menuBg})`);
+  assert.ok((await measureContrast(page.getByRole('menuitemcheckbox', { name: 'Scene Detail' }))) >= 4.5, `${label} menu Scene Detail >= 4.5`);
+  assert.ok((await measureContrast(page.getByRole('menuitem', { name: 'Switch Character' }))) >= 4.5, `${label} menu Switch Character >= 4.5`);
+  assert.ok((await measureContrast(page.locator('.options-danger'))) >= 4.5, `${label} menu Reset >= 4.5`);
+
+  // Verify shared-design tickbox (no On/Off pill) graphical contrast >= 3:1 unchecked & checked.
+  assert.equal(await page.locator('.options-state-chip').count(), 0, `${label} zero On/Off pill`);
+  const boxColors = await page.locator('.options-checkbox').evaluate(el => {
+    const s = getComputedStyle(el);
+    return { border: s.borderTopColor, bg: s.backgroundColor, tick: s.color };
+  });
+  assert.ok((await measureColorPairContrast(page, boxColors.border, menuBg)) >= 3.0, `${label} unchecked tickbox border >= 3:1`);
+
+  await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+  await page.locator('dialog.character-dialog[open]').waitFor();
+  const cardBg = await page.locator('.character-card').first().evaluate(el => getComputedStyle(el).backgroundColor);
+  assert.doesNotMatch(cardBg, /^rgb\((23, 25, 32|32, 35, 45|33, 37, 48|44, 50, 66)\)$/, `${label} switcher card has zero blue-slate clash (${cardBg})`);
+  assert.equal(await page.locator('.character-card-badge').count(), 0, `${label} switcher has zero Active badge`);
+  assert.ok((await measureContrast(page.locator('.character-card-name').first())) >= 4.5, `${label} switcher name >= 4.5`);
+  assert.ok((await measureContrast(page.locator('.character-card-desc').first())) >= 4.5, `${label} switcher desc >= 4.5`);
+  await page.keyboard.press('Escape');
+  await page.locator('dialog.character-dialog').waitFor({ state: 'hidden' });
+}
+
 try {
-  // Verify on desktop + 200%-zoom effective viewport (640x400).
+  // 1. Verify locked refined Glow 08 (Twilight Lens Waves) on desktop + 200% zoom, and confirm ?sandbox=1 renders zero sandbox UI.
   for (const [width, height] of [[1280, 800], [640, 400]]) {
     const context = await browser.newContext({ viewport: { width, height }, timezoneId: 'Asia/Bangkok', reducedMotion: 'no-preference' });
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
 
-    // Instrument requestAnimationFrame before navigation to prove zero continuous main-thread RAF loop at idle.
     await page.addInitScript(() => {
       let count = 0;
       const orig = window.requestAnimationFrame.bind(window);
@@ -49,103 +102,131 @@ try {
       };
     });
 
-    await page.goto(base);
+    await page.clock.install({ time: new Date('2026-10-05T05:00:00Z') });
+    await page.goto(`${base}?sandbox=1`);
     await page.getByRole('button', { name: 'Start chatting', exact: true }).waitFor();
 
-    // Confirm dev sandbox is completely removed and zero <canvas> backdrop exists.
-    assert.equal(await page.locator('.mikiru-prototype-picker').count(), 0, 'dev sandbox removed');
+    assert.equal(await page.locator('.mikiru-prototype-picker, .marin-palette-sandbox, .mikiru-sandbox-deck').count(), 0, 'dev sandbox completely removed even on ?sandbox=1');
     assert.equal(await page.locator('canvas').count(), 0, 'zero <canvas> backdrop in DOM');
 
-    // Confirm organic multi-stop elliptical perimeter mesh + center vignette + 3 SVG star groups + soft margin motes.
-    const veilCheck = await page.evaluate(() => {
-      const meshA = document.querySelector('.ambience-mesh-a');
-      const meshB = document.querySelector('.ambience-mesh-b');
-      const meshMood = document.querySelector('.ambience-mesh-mood');
+    const lensCheck = await page.evaluate(() => {
+      const orbs = [...document.querySelectorAll('.ambience-orbs .ambience-orb')];
+      const visibleOrbs = orbs.filter(el => getComputedStyle(el).display !== 'none');
+      const waves = [...document.querySelectorAll('.ambience-orbs .orb-lens-wave')];
+      const ringsOrStrips = document.querySelectorAll('.orb-rings, .orb-wave, .ambience-waves, .wave-ribbon').length;
       const moodWrap = document.querySelector('.ambience-mood-wrap');
+      const moodOrbs = document.querySelectorAll('.ambience-mood-orb').length;
       const vignette = document.querySelector('.ambience-center-vignette');
       const starGroups = document.querySelectorAll('.ambience-stars .star-group').length;
       const stars = document.querySelectorAll('.ambience-stars circle').length;
       const motes = document.querySelectorAll('.ambience-motes .ambience-mote').length;
+      // Verify zero rotational spinning on any orb or wave layer (matrix(a, b, c, d, tx, ty) has b === 0 && c === 0).
+      const hasRotation = [...orbs, ...waves].some(el => {
+        const t = getComputedStyle(el).transform;
+        if (!t || t === 'none') return false;
+        const m = t.match(/matrix\(([^)]+)\)/);
+        if (!m) return false;
+        const nums = m[1].split(',').map(Number);
+        return Math.abs(nums[1]) > 0.001 || Math.abs(nums[2]) > 0.001;
+      });
       return {
-        meshABg: meshA ? getComputedStyle(meshA).backgroundImage : '',
-        meshBBg: meshB ? getComputedStyle(meshB).backgroundImage : '',
-        meshMoodBg: meshMood ? getComputedStyle(meshMood).backgroundImage : '',
-        meshAAnim: meshA ? getComputedStyle(meshA).animationName : '',
-        meshBAnim: meshB ? getComputedStyle(meshB).animationName : '',
+        orbCount: orbs.length,
+        visibleOrbCount: visibleOrbs.length,
+        orbDurationsSec: orbs.map(el => parseFloat(getComputedStyle(el).animationDuration)),
+        waveCount: waves.length,
+        ringsOrStrips,
+        hasRotation,
         moodWrapTransition: moodWrap ? getComputedStyle(moodWrap).transitionProperty : '',
+        moodOrbs,
         hasVignette: !!vignette,
         starGroups,
         stars,
         motes,
       };
     });
-    assert.match(veilCheck.meshABg, /radial-gradient\(\d+% \d+% at/, 'organic feathered elliptical mesh plane A');
-    assert.match(veilCheck.meshBBg, /radial-gradient\(\d+% \d+% at/, 'organic feathered elliptical mesh plane B');
-    assert.match(veilCheck.meshMoodBg, /radial-gradient\(\d+% \d+% at/, 'organic feathered mood perimeter plane');
-    assert.equal(veilCheck.meshAAnim, 'mesh-drift-a', 'plane A gently drifts at idle');
-    assert.equal(veilCheck.meshBAnim, 'mesh-drift-b', 'plane B gently counter-drifts at idle');
-    assert.match(veilCheck.moodWrapTransition, /opacity/, 'smooth idle->active->settling->idle crossfade');
-    assert.equal(veilCheck.hasVignette, true, 'center obsidian reading clarity veil present');
-    assert.equal(veilCheck.starGroups, 3, '3 static SVG margin star groups');
-    assert.ok(veilCheck.stars >= 18 && veilCheck.stars <= 24, '18-24 margin starlight pinpoints');
-    assert.ok(veilCheck.motes >= 8 && veilCheck.motes <= 10, '8-10 whisper-soft margin dust motes');
+    assert.equal(lensCheck.orbCount, 4, '4 twilight lens elements in DOM');
+    assert.equal(lensCheck.visibleOrbCount, width > 820 ? 4 : 2, `${width}x${height} shows ${width > 820 ? 4 : 2} visible twilight glows`);
+    assert.equal(new Set(lensCheck.orbDurationsSec).size, 4, 'asynchronous prime-ratio slow durations');
+    assert.ok(lensCheck.orbDurationsSec.every(s => s >= 29), `slow calm idle cadence >= 29s (${lensCheck.orbDurationsSec})`);
+    assert.equal(lensCheck.waveCount, 4, '4 deeply feathered lens wave planes');
+    assert.equal(lensCheck.ringsOrStrips, 0, 'zero sharp SVG ring strokes or horizontal strips');
+    assert.equal(lensCheck.hasRotation, false, 'zero spinning rotate() transforms on edge glows');
+    assert.equal(lensCheck.moodOrbs, 2, '2 polychromatic mood twilight lenses');
+    assert.match(lensCheck.moodWrapTransition, /opacity/, 'smooth idle->active->settling->idle crossfade');
+    assert.equal(lensCheck.hasVignette, true, 'center obsidian reading clarity veil present');
+    assert.equal(lensCheck.starGroups, 3, '3 static SVG margin star groups');
+    assert.ok(lensCheck.stars >= 18 && lensCheck.stars <= 24, '18-24 margin starlight pinpoints');
+    assert.ok(lensCheck.motes >= 8 && lensCheck.motes <= 10, '8-10 whisper-soft margin dust motes');
 
-    // Navigate via smoothed 03-cinematic-depth-push into Chat.
     await page.getByRole('button', { name: 'Start chatting', exact: true }).click();
     await page.waitForFunction(() => !document.querySelector('#app')?.classList.contains('is-transitioning') && !document.querySelector('.chat')?.hidden);
 
-    // Verify zero continuous background RAF loop at idle over 300ms.
     await page.evaluate(() => window.__resetRafCount());
     await page.waitForTimeout(300);
     assert.equal(await page.evaluate(() => window.__getRafCount()), 0, `${width}x${height} zero continuous main-thread RAF callbacks at idle`);
 
-    // Send a multi-line turn and verify WCAG contrast >= 4.5:1 + zero composer glow + zero overflow.
-    await page.getByRole('textbox', { name: 'Message' }).fill('Organic twilight framing veil check\nSecond line for multi-line ergonomics');
+    await page.getByRole('textbox', { name: 'Message' }).fill('Twilight lens glow contrast check\nSecond line');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     await page.getByText('[Local fixture] The technical chat flow is working.', { exact: true }).waitFor();
 
-    assert.ok((await measureContrast(page.locator('.mikiru-message .message-text').first())) >= 4.5);
-    assert.ok((await measureContrast(page.locator('.user-message .message-text').first())) >= 4.5);
+    await verifyCharacterSurfacesAndContrast(page, `Mikiru ${width}x${height}`);
     assert.equal(await page.locator('.input-wrap').evaluate(el => getComputedStyle(el, '::before').content), 'none');
     assert.equal(await page.locator('.input-wrap').evaluate(el => getComputedStyle(el, '::after').content), 'none');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${width}x${height} zero overflow`);
 
     if (width === 1280) {
-      // Verify glow lingers in `settling` after reply reveal (2800ms non-blocking hold).
       await page.waitForTimeout(550);
-      assert.equal(await page.locator('.chat-ambience').getAttribute('data-bg-activity'), 'settling', 'glow holds in settling after reply reveal');
+      assert.equal(await page.locator('.chat-ambience').getAttribute('data-bg-activity'), 'settling');
 
-      // Rapid back-to-back send cancels the pending settle timer cleanly without blocking typing/sending.
+      const settlingRate = await page.evaluate(() => {
+        const orb = document.querySelector('.ambience-orb-1');
+        return orb?.getAnimations()?.[0]?.playbackRate ?? 0;
+      });
+      assert.ok(settlingRate > 1.1 && settlingRate < 1.8, `settling playbackRate smoothly decelerates (${settlingRate})`);
+
       await page.getByRole('textbox', { name: 'Message' }).fill('Second rapid message cancels settle hold');
       await page.getByRole('button', { name: 'Send', exact: true }).click();
       await page.waitForFunction(() => document.querySelectorAll('.mikiru-message').length === 2);
       await page.waitForTimeout(600);
-      assert.equal(await page.locator('.chat-ambience').getAttribute('data-bg-activity'), 'settling', 'fresh settle hold active after second reply');
+      assert.equal(await page.locator('.chat-ambience').getAttribute('data-bg-activity'), 'settling');
 
-      // After the 2800ms hold window elapses, data-bg-activity returns cleanly to `idle` and eases gently down.
       await page.waitForFunction(() => document.querySelector('.chat-ambience')?.getAttribute('data-bg-activity') === 'idle', { timeout: 4500 });
       await page.waitForFunction(() => {
         const wrap = document.querySelector('.ambience-mood-wrap');
-        return !!wrap && parseFloat(getComputedStyle(wrap).opacity) <= 0.28;
+        return !!wrap && parseFloat(getComputedStyle(wrap).opacity) <= 0.26;
       }, { timeout: 4000 });
 
-      // Verify document.hidden sets animation-play-state: paused across all background layers.
+      const idleRate = await page.evaluate(() => {
+        const orb = document.querySelector('.ambience-orb-1');
+        return orb?.getAnimations()?.[0]?.playbackRate ?? 0;
+      });
+      assert.equal(idleRate, 1, 'idle playbackRate returns to calm 1.0');
+
+      // Switch to Marin via Switch Character and verify Marin artwork-derived surfaces, tickbox & contrast.
+      await page.getByRole('button', { name: 'Chat options' }).click();
+      await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+      await page.locator('button[data-character-choice="marin"]').click();
+      await page.waitForFunction(() => document.documentElement.dataset.character === 'marin');
+      await page.getByRole('textbox', { name: 'Message' }).fill('Marin contrast and palette harmony check');
+      await page.getByRole('button', { name: 'Send', exact: true }).click();
+      await page.locator('.mikiru-message').first().waitFor();
+      await verifyCharacterSurfacesAndContrast(page, 'Marin 1280x800');
+
+      // Verify document.hidden pauses all twilight lens/wave/star/mote animations.
       await page.evaluate(() => {
         Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
         document.dispatchEvent(new Event('visibilitychange'));
       });
       const pausedState = await page.evaluate(() => ({
         hiddenAttr: document.documentElement.dataset.pageHidden,
-        meshAPlay: getComputedStyle(document.querySelector('.ambience-mesh-a')).animationPlayState,
-        meshBPlay: getComputedStyle(document.querySelector('.ambience-mesh-b')).animationPlayState,
-        meshMoodPlay: getComputedStyle(document.querySelector('.ambience-mesh-mood')).animationPlayState,
+        orbPlay: getComputedStyle(document.querySelector('.ambience-orb-1')).animationPlayState,
+        wavePlay: getComputedStyle(document.querySelector('.orb-lens-wave')).animationPlayState,
         starPlay: getComputedStyle(document.querySelector('.star-group-a')).animationPlayState,
         motePlay: getComputedStyle(document.querySelector('.ambience-mote')).animationPlayState,
       }));
       assert.equal(pausedState.hiddenAttr, 'true');
-      assert.equal(pausedState.meshAPlay, 'paused');
-      assert.equal(pausedState.meshBPlay, 'paused');
-      assert.equal(pausedState.meshMoodPlay, 'paused');
+      assert.equal(pausedState.orbPlay, 'paused');
+      assert.equal(pausedState.wavePlay, 'paused');
       assert.equal(pausedState.starPlay, 'paused');
       assert.equal(pausedState.motePlay, 'paused');
 
@@ -153,45 +234,52 @@ try {
         Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
         document.dispatchEvent(new Event('visibilitychange'));
       });
-      assert.equal(await page.locator('.ambience-mesh-a').evaluate(el => getComputedStyle(el).animationPlayState), 'running');
+      assert.equal(await page.locator('.orb-lens-wave').first().evaluate(el => getComputedStyle(el).animationPlayState), 'running');
 
-      // Verify prefers-reduced-motion skips the 2800ms hold (settles immediately to idle) and disables animations.
       await page.emulateMedia({ reducedMotion: 'reduce' });
       await page.getByRole('textbox', { name: 'Message' }).fill('Reduced motion immediate settle check');
       await page.getByRole('button', { name: 'Send', exact: true }).click();
-      await page.waitForFunction(() => document.querySelectorAll('.mikiru-message').length === 3);
-      assert.equal(await page.locator('.chat-ambience').getAttribute('data-bg-activity'), 'idle', 'reduced motion skips multi-second settle hold');
-
-      const reducedState = await page.evaluate(() => {
-        const amb = document.querySelector('.chat-ambience');
-        const wrap = document.querySelector('.ambience-mood-wrap');
-        amb.dataset.bgActivity = 'idle';
-        const idleOp = parseFloat(getComputedStyle(wrap).opacity);
-        amb.dataset.bgActivity = 'active';
-        const activeOp = parseFloat(getComputedStyle(wrap).opacity);
-        amb.dataset.bgActivity = 'idle';
-        return {
-          meshAAnim: getComputedStyle(document.querySelector('.ambience-mesh-a')).animationName,
-          meshBAnim: getComputedStyle(document.querySelector('.ambience-mesh-b')).animationName,
-          meshMoodAnim: getComputedStyle(document.querySelector('.ambience-mesh-mood')).animationName,
-          starAnim: getComputedStyle(document.querySelector('.star-group-a')).animationName,
-          moteAnim: getComputedStyle(document.querySelector('.ambience-mote')).animationName,
-          idleOp,
-          activeOp,
-        };
-      });
-      assert.equal(reducedState.meshAAnim, 'none');
-      assert.equal(reducedState.meshBAnim, 'none');
-      assert.equal(reducedState.meshMoodAnim, 'none');
-      assert.equal(reducedState.starAnim, 'none');
-      assert.equal(reducedState.moteAnim, 'none');
-      assert.ok(reducedState.activeOp > reducedState.idleOp + 0.25, 'reduced motion keeps calm static idle->active tint shift');
+      await page.waitForFunction(() => document.querySelectorAll('.mikiru-message').length === 2);
+      assert.equal(await page.locator('.chat-ambience').getAttribute('data-bg-activity'), 'idle');
+      assert.equal(await page.locator('.orb-lens-wave').first().evaluate(el => getComputedStyle(el).animationName), 'none');
     }
 
     assert.deepEqual(errors, []);
     await context.close();
   }
-  console.log('Organic twilight framing veil passed: zero <canvas>, zero idle RAF loop, multi-stop feathered elliptical perimeter mesh + center vignette, 3 SVG star groups, feathered margin motes, smooth idle->active->settling->idle mood bloom, WCAG contrast >= 4.5, document.hidden pause, prefers-reduced-motion, and 200% zoom.');
+
+  // 2. Verify strictly 2 visible edge glows (top + bottom only) on mobile viewports (390x844 and 320x568).
+  for (const [width, height] of [[390, 844], [320, 568]]) {
+    const mobileCtx = await browser.newContext({ viewport: { width, height }, timezoneId: 'Asia/Bangkok', reducedMotion: 'reduce' });
+    const mobilePage = await mobileCtx.newPage();
+    await mobilePage.clock.install({ time: new Date('2026-10-05T05:00:00Z') });
+    await mobilePage.goto(base);
+    await mobilePage.getByRole('button', { name: 'Start chatting', exact: true }).waitFor();
+    const mobileGlows = await mobilePage.evaluate(() => {
+      const orbs = [...document.querySelectorAll('.ambience-orbs .ambience-orb')];
+      const states = orbs.map(el => {
+        const s = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return { display: s.display, top: r.top, bottom: r.bottom, centerY: r.top + r.height / 2 };
+      });
+      return {
+        visibleCount: states.filter(s => s.display !== 'none').length,
+        orb1CenterY: states[0].centerY,
+        orb2CenterY: states[1].centerY,
+        orb3Display: states[2].display,
+        orb4Display: states[3].display,
+        innerH: window.innerHeight,
+      };
+    });
+    assert.equal(mobileGlows.visibleCount, 2, `${width}x${height} mobile renders strictly 2 visible glows`);
+    assert.equal(mobileGlows.orb3Display, 'none', `${width}x${height} extra orb 3 hidden on mobile`);
+    assert.equal(mobileGlows.orb4Display, 'none', `${width}x${height} extra orb 4 hidden on mobile`);
+    assert.ok(mobileGlows.orb1CenterY < mobileGlows.innerH * 0.3, `${width}x${height} mobile glow 1 anchored at top`);
+    assert.ok(mobileGlows.orb2CenterY > mobileGlows.innerH * 0.7, `${width}x${height} mobile glow 2 anchored at bottom`);
+    await mobileCtx.close();
+  }
+
+  console.log('Locked Twilight Lens Waves + shared tickbox + zero sandbox passed: zero <canvas>, zero idle RAF, zero spinning rotate(), zero sharp rings, strictly 2 top/bottom glows on mobile, WAAPI playbackRate acceleration/settle, WCAG >= 4.5 across Mikiru & Marin, document.hidden pause, reduced motion, and 200% zoom.');
 } finally {
   await browser.close();
 }

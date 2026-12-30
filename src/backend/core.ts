@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEFAULT_CHARACTER_ID } from '../shared/characters.ts';
 import {
   chatRequestSchema, chatResponseSchema, compactRequestSchema, compactResponseSchema,
   compactEnvelopeSchema, turnEnvelopeSchema, statePatchSchema, relationshipSchema, moodSchema,
@@ -52,22 +53,24 @@ export class Core {
     ) {
       throw new Failure('INVALID_REQUEST', 400);
     }
+    const characterId = r.characterId ?? DEFAULT_CHARACTER_ID;
     const characterData = {
       relationship: r.relationship,
       mood: r.mood,
       memory: inferenceMemory(r.memory),
-      recentConversation: conversationText(r.recentTurns),
+      recentConversation: conversationText(r.recentTurns, characterId),
       userText: r.userMessage.text,
     };
     contextLimit(characterData);
-    const runtime = await this.content.runtime(signal);
+    const runtime = await this.content.runtime(signal, characterId);
     signal.throwIfAborted();
+    const sceneDetail = r.sceneDetail ?? r.descriptions;
     const result = await this.provider.complete({
       messages: turnMessages(r, runtime),
       kind: 'turn',
       schema: TURN_JSON_SCHEMA,
       signal,
-      descriptions: r.descriptions,
+      descriptions: sceneDetail,
     });
     signal.throwIfAborted();
     const proposal = output(turnEnvelopeSchema, result.text);
@@ -104,7 +107,8 @@ export class Core {
     if (r.currentMemory.items.some(i => i.status !== 'active')) {
       throw new Failure('INVALID_REQUEST', 400);
     }
-    contextLimit({ memory: inferenceMemory(r.currentMemory), conversation: conversationText(r.turns) });
+    const characterId = r.characterId ?? DEFAULT_CHARACTER_ID;
+    contextLimit({ memory: inferenceMemory(r.currentMemory), conversation: conversationText(r.turns, characterId) });
     signal.throwIfAborted();
     const result = await this.provider.complete({
       messages: compactMessages(r),

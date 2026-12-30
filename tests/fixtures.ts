@@ -1,13 +1,15 @@
+import { DEFAULT_CHARACTER_ID, type CharacterId } from '../src/shared/characters.ts';
 import type { ChatRequest, ChatResponse, MemoryOperation, Snapshot } from '../src/shared/contracts.ts';
 import { initialMood } from '../src/shared/state.ts';
 
 export const now = '2026-10-05T05:00:00.000Z';
 export const zeroMood = { positive: 0, irritation: 0, sadness: 0, embarrassment: 0, concern: 0, jealousy: 0, suspicion: 0 };
 
-export function snapshot(): Snapshot {
+export function snapshot(characterId: CharacterId = DEFAULT_CHARACTER_ID): Snapshot {
   return {
     meta: {
-      schemaVersion: 2,
+      schemaVersion: 3,
+      characterId,
       instanceId: crypto.randomUUID(),
       revision: 0,
       createdAt: now,
@@ -27,6 +29,7 @@ export function snapshot(): Snapshot {
 
 export function request(s = snapshot(), text = 'Hello'): ChatRequest {
   return {
+    characterId: s.meta.characterId,
     instanceId: s.meta.instanceId,
     baseRevision: s.meta.revision,
     userMessage: { id: crypto.randomUUID(), text, clientCreatedAt: now },

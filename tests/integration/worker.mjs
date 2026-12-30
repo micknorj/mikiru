@@ -64,14 +64,20 @@ try {
   assert.equal(accepted.reply, '[Local fixture] The technical chat flow is working.');
   assert.ok(accepted.acceptedStatePatch);
 
-  // Sized character WebP derivative works; missing optional scene art returns clean 404; direct filenames blocked.
+  // Sized character WebP derivatives work for both characters; unknown character/scene art returns clean 404; direct filenames blocked.
   const artwork = await fetch(`${base}/api/art/mikiru?size=md`, { headers: origin });
   assert.equal(artwork.status, 200);
   assert.equal(artwork.headers.get('content-type'), 'image/webp');
   await artwork.body?.cancel();
+  const marinArtwork = await fetch(`${base}/api/art/marin?size=sm`, { headers: origin });
+  assert.equal(marinArtwork.status, 200);
+  assert.equal(marinArtwork.headers.get('content-type'), 'image/webp');
+  await marinArtwork.body?.cancel();
+  assert.equal((await fetch(`${base}/api/art/unknown`, { headers: origin })).status, 404);
   assert.equal((await fetch(`${base}/api/art/scene/backdrop`, { headers: origin })).status, 404);
   assert.equal((await fetch(`${base}/mikiru.webp`, { headers: origin })).status, 404);
   assert.equal((await fetch(`${base}/mikiru-md.webp`, { headers: origin })).status, 404);
+  assert.equal((await fetch(`${base}/marin-sm.webp`, { headers: origin })).status, 404);
   console.log('Local workerd passed required secret loading, Turnstile verification, structured Worker/Groq turn validation, sized WebP artwork, optional scene art 404, and direct-filename isolation.');
 } finally {
   await worker.close();

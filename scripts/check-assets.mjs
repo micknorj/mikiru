@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const ALLOWED_WORKER_ASSET = /^(?:mikiru(?:-(?:sm|md|lg))?|scene-[a-z0-9][a-z0-9-]{0,39})\.webp$/;
+const ALLOWED_WORKER_ASSET = /^(?:(?:mikiru|marin)(?:-(?:sm|md|lg))?|scene-[a-z0-9][a-z0-9-]{0,39})\.webp$/;
 
 async function scan(directory) {
   let entries;

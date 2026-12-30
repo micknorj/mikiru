@@ -1,8 +1,11 @@
 import { z } from 'zod';
+import { CHARACTER_IDS, type CharacterId } from './characters.ts';
 import { LIMITS, MOOD_DELTA_CAP } from './config.ts';
 
 // Use interpreted validation in the browser and backend.
 z.config({ jitless: true });
+
+export const characterIdSchema = z.enum(CHARACTER_IDS);
 
 const uuid = z.uuid();
 const iso = z.iso.datetime({ offset: true });
@@ -58,8 +61,14 @@ export const metaV1Schema = z.strictObject({
   schemaVersion: z.literal(1), instanceId: uuid, revision: count, createdAt: iso,
   lastSuccessfulConversationAt: iso.nullable(), compactedThroughSeq: count, sleepSeed: uuid,
 });
-export const metaSchema = z.strictObject({
+export const metaV2Schema = z.strictObject({
   schemaVersion: z.literal(2), instanceId: uuid, revision: count, createdAt: iso,
+  lastSuccessfulConversationAt: iso.nullable(), compactedThroughSeq: count, sleepSeed: uuid,
+  turnCount: count, latestSeq: count,
+  awakeUntil: iso.nullable().default(null),
+});
+export const metaSchema = z.strictObject({
+  schemaVersion: z.literal(3), characterId: characterIdSchema, instanceId: uuid, revision: count, createdAt: iso,
   lastSuccessfulConversationAt: iso.nullable(), compactedThroughSeq: count, sleepSeed: uuid,
   turnCount: count, latestSeq: count,
   awakeUntil: iso.nullable().default(null),
@@ -72,6 +81,7 @@ const timeContextSchema = z.strictObject({
   wokenFromSleep: z.boolean().default(false),
 });
 export const chatRequestSchema = z.strictObject({
+  characterId: characterIdSchema.optional(),
   instanceId: uuid, baseRevision: count,
   userMessage: z.strictObject({
     id: uuid,
@@ -79,7 +89,9 @@ export const chatRequestSchema = z.strictObject({
     clientCreatedAt: iso,
   }),
   relationship: relationshipSchema, mood: moodSchema, memory: memorySchema,
-  recentTurns: turns, timeContext: timeContextSchema, descriptions: z.boolean().default(false),
+  recentTurns: turns, timeContext: timeContextSchema,
+  descriptions: z.boolean().default(false),
+  sceneDetail: z.boolean().optional(),
 });
 const replySchema = z.string().min(1).max(LIMITS.REPLY_CHARS).refine(v => v.trim().length > 0);
 export const stateProposalSchema = z.strictObject({
@@ -94,7 +106,10 @@ export const chatResponseSchema = z.strictObject({
   requestId: uuid, instanceId: uuid, baseRevision: count,
   reply: replySchema, acceptedStatePatch: statePatchSchema,
 });
-export const compactRequestSchema = z.strictObject({ instanceId: uuid, baseRevision: count, currentMemory: memorySchema, turns: turns.refine(v => v.length > 0) });
+export const compactRequestSchema = z.strictObject({
+  characterId: characterIdSchema.optional(),
+  instanceId: uuid, baseRevision: count, currentMemory: memorySchema, turns: turns.refine(v => v.length > 0),
+});
 export const compactResponseSchema = z.strictObject({ requestId: uuid, instanceId: uuid, baseRevision: count, throughSeq: count.min(1), memoryOps: memoryOpsSchema });
 export const compactEnvelopeSchema = z.strictObject({ memoryOps: memoryOpsSchema });
 const errorCodeSchema = z.enum(['INVALID_REQUEST', 'RATE_LIMITED', 'MODEL_UNAVAILABLE', 'MODEL_INVALID_OUTPUT', 'CONTEXT_LIMIT', 'TIMEOUT', 'TURNSTILE_FAILED', 'INTERNAL_ERROR']);
@@ -121,4 +136,5 @@ export type ChatResponse = z.infer<typeof chatResponseSchema>;
 export type CompactRequest = z.infer<typeof compactRequestSchema>;
 export type CompactResponse = z.infer<typeof compactResponseSchema>;
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
+export type { CharacterId };
 export type Snapshot = { meta: MetaState; relationship: RelationshipState; mood: MoodState; memory: StructuredMemory; turns: CommittedTurn[] };

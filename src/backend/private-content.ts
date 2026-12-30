@@ -1,11 +1,12 @@
+import type { CharacterId } from '../shared/characters.ts';
 import { PRIVATE_LIMITS } from './config.ts';
 import { Failure } from './errors.ts';
 
 export type CharacterArtSize = 'sm' | 'md' | 'lg';
 
 export interface PrivateContent {
-  runtime(signal: AbortSignal): Promise<string>;
-  artwork(signal: AbortSignal, size?: CharacterArtSize): Promise<Response | null>;
+  runtime(signal: AbortSignal, characterId?: CharacterId): Promise<string>;
+  artwork(signal: AbortSignal, size?: CharacterArtSize, characterId?: CharacterId): Promise<Response | null>;
   sceneArtwork?(name: string, signal: AbortSignal): Promise<Response | null>;
 }
 

@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import sharp from 'sharp';
+import { DEFAULT_CHARACTER_ID, isCharacterId } from '../src/shared/characters.ts';
 import { validateArtwork, SCENE_ART_NAME } from '../src/backend/private-content.ts';
 import { PRIVATE_LIMITS } from '../src/backend/config.ts';
 import { artworkFixture } from '../tests/artwork-fixture.mjs';
@@ -7,19 +9,29 @@ import { artworkFixture } from '../tests/artwork-fixture.mjs';
 export const DEFAULT_CLOUDFLARE_ART_ORIGIN = 'https://mikiru.norj.workers.dev';
 export const DEFAULT_CLOUDFLARE_ALLOWED_ORIGIN = 'https://micknorj.github.io';
 
-const CHARACTER_SIZE_FILES = {
-  sm: 'mikiru-sm.webp',
-  md: 'mikiru-md.webp',
-  lg: 'mikiru-lg.webp',
-  default: 'mikiru.webp',
+const PRIVATE_FALLBACK_FILES = {
+  mikiru: 'character.webp',
+  marin: 'marin.webp',
 };
 
+const SIZE_SPECS = {
+  sm: { maxDim: 640, quality: 84 },
+  md: { maxDim: 960, quality: 85 },
+  lg: { maxDim: 1600, quality: 86 },
+  default: { maxDim: 1600, quality: 86 },
+};
+
+function sizeFileName(characterId, size) {
+  if (size === 'sm' || size === 'md' || size === 'lg') return `${characterId}-${size}.webp`;
+  return `${characterId}.webp`;
+}
+
 function parseArtMode(raw) {
-  const normalized = (raw ?? 'cloudflare').trim().toLowerCase();
-  if (normalized === 'cloudflare' || normalized === 'local' || normalized === 'fixture') {
+  const normalized = (raw ?? 'auto').trim().toLowerCase();
+  if (normalized === 'auto' || normalized === 'cloudflare' || normalized === 'local' || normalized === 'fixture') {
     return normalized;
   }
-  return 'cloudflare';
+  return 'auto';
 }
 
 function makeWebpResponse(bytes, etag, source) {
@@ -40,32 +52,49 @@ async function computeEtag(bytes) {
   return `"${hex}"`;
 }
 
+async function resizeInMemory(rawBytes, normalizedSize) {
+  const spec = SIZE_SPECS[normalizedSize] ?? SIZE_SPECS.default;
+  const img = sharp(rawBytes, { failOn: 'error' });
+  const meta = await img.metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (width > 0 && height > 0 && width <= spec.maxDim && height <= spec.maxDim && rawBytes.byteLength <= 256 * 1024) {
+    return validateArtwork(new Uint8Array(rawBytes));
+  }
+  const resized = await img
+    .resize({ width: spec.maxDim, height: spec.maxDim, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: spec.quality, effort: 4 })
+    .toBuffer();
+  return validateArtwork(new Uint8Array(resized));
+}
+
 /**
  * Dev-only artwork resolver for local fixture/preview runs.
- * - `cloudflare`: fetches read-only from the public Cloudflare Worker artwork endpoint
- *   using the production Origin server-side (zero CORS errors on 127.0.0.1, RAM-only cache,
- *   never writes image bytes to tracked repo files). Falls back cleanly to `.local/worker/assets/`
- *   then synthetic 64px fixture if offline.
- * - `local`: reads from `.local/worker/assets/`, falling back to synthetic fixture.
- * - `fixture`: serves synthetic 64px WebP strictly offline (used by deterministic automated tests).
+ * - `auto` (default for `dev:preview`): `.local/worker/assets/` -> `.private/*.webp` (resized
+ *   on-the-fly in RAM with `sharp`, never written to tracked dirs) -> Cloudflare read-only proxy
+ *   -> synthetic 64px fixture.
+ * - `cloudflare`: Cloudflare read-only proxy -> `.local/worker/assets/` -> `.private/*.webp` -> fixture.
+ * - `local`: `.local/worker/assets/` -> `.private/*.webp` -> fixture.
+ * - `fixture`: synthetic 64px WebP strictly offline (used by deterministic automated tests).
  */
 export function createDevArtworkResolver(options = {}) {
   const mode = parseArtMode(options.mode ?? process.env.MIKIRU_DEV_ART_SOURCE);
   const upstreamOrigin = (options.upstreamOrigin ?? process.env.MIKIRU_DEV_ART_ORIGIN ?? DEFAULT_CLOUDFLARE_ART_ORIGIN).replace(/\/+$/, '');
   const upstreamCorsOrigin = options.upstreamCorsOrigin ?? DEFAULT_CLOUDFLARE_ALLOWED_ORIGIN;
   const localAssetsDir = resolve(options.localAssetsDir ?? '.local/worker/assets');
+  const privateDir = options.privateDir === null ? null : resolve(options.privateDir ?? '.private');
   const fetcher = options.fetcher ?? globalThis.fetch.bind(globalThis);
   const timeoutMs = options.timeoutMs ?? 6_000;
   const log = options.log ?? (msg => console.log(msg));
 
   // Session-only RAM cache (never written to disk).
   const ramCache = new Map();
-  let announcedSource = null;
+  const announcedSources = new Map();
 
-  const announce = (source, detail) => {
-    if (announcedSource === source) return;
-    announcedSource = source;
-    log(`[dev-art] Active artwork source: ${source}${detail ? ` (${detail})` : ''}`);
+  const announce = (characterId, source, detail) => {
+    if (announcedSources.get(characterId) === source) return;
+    announcedSources.set(characterId, source);
+    log(`[dev-art] Active ${characterId} artwork source: ${source}${detail ? ` (${detail})` : ''}`);
   };
 
   async function fetchCloudflare(pathAndQuery, signal) {
@@ -101,20 +130,27 @@ export function createDevArtworkResolver(options = {}) {
     return makeWebpResponse(bytes, etag, 'cloudflare');
   }
 
-  async function readLocalAsset(fileName) {
-    const cacheKey = `local:${fileName}`;
+  async function readDiskAsset(dir, fileName, sourceTag, resizeTargetSize = null) {
+    if (!dir) return null;
+    const cacheKey = `${sourceTag}:${dir}:${fileName}:${resizeTargetSize ?? 'raw'}`;
     if (ramCache.has(cacheKey)) {
       const entry = ramCache.get(cacheKey);
-      return entry ? makeWebpResponse(entry.bytes, entry.etag, 'local') : null;
+      return entry ? makeWebpResponse(entry.bytes, entry.etag, sourceTag) : null;
     }
     try {
-      const raw = new Uint8Array(await readFile(join(localAssetsDir, fileName)));
-      const bytes = validateArtwork(raw);
+      const raw = new Uint8Array(await readFile(join(dir, fileName)));
+      const validated = validateArtwork(raw);
+      const bytes = resizeTargetSize ? await resizeInMemory(validated, resizeTargetSize) : validated;
       const etag = await computeEtag(bytes);
       ramCache.set(cacheKey, { bytes, etag });
-      return makeWebpResponse(bytes, etag, 'local');
+      return makeWebpResponse(bytes, etag, sourceTag);
     } catch (error) {
       if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+        ramCache.set(cacheKey, null);
+        return null;
+      }
+      if (error instanceof Error && /WEBP|ARTWORK/i.test(error.message)) {
+        log(`[dev-art] Warning: ${fileName} is not valid WebP bytes (re-encode to WebP); falling back.`);
         ramCache.set(cacheKey, null);
         return null;
       }
@@ -122,8 +158,8 @@ export function createDevArtworkResolver(options = {}) {
     }
   }
 
-  async function fixtureResponse() {
-    const cacheKey = 'fixture:mikiru';
+  async function fixtureResponse(characterId) {
+    const cacheKey = `fixture:${characterId}`;
     if (!ramCache.has(cacheKey)) {
       const bytes = new Uint8Array(artworkFixture);
       ramCache.set(cacheKey, { bytes, etag: await computeEtag(bytes) });
@@ -132,56 +168,85 @@ export function createDevArtworkResolver(options = {}) {
     return makeWebpResponse(entry.bytes, entry.etag, 'fixture');
   }
 
+  async function tryLocal(characterId, normalizedSize) {
+    const localFile = sizeFileName(characterId, normalizedSize);
+    const defaultFile = `${characterId}.webp`;
+    const fromPrepared = (await readDiskAsset(localAssetsDir, localFile, 'local'))
+      ?? (localFile !== defaultFile ? await readDiskAsset(localAssetsDir, defaultFile, 'local', normalizedSize) : null);
+    if (fromPrepared) {
+      announce(characterId, 'local', '.local/worker/assets');
+      return fromPrepared;
+    }
+    const fromPrivate = await readDiskAsset(privateDir, PRIVATE_FALLBACK_FILES[characterId], 'local', normalizedSize);
+    if (fromPrivate) {
+      announce(characterId, 'local', `.private/${PRIVATE_FALLBACK_FILES[characterId]} (RAM-resized)`);
+      return fromPrivate;
+    }
+    return null;
+  }
+
+  async function tryCloudflare(characterId, normalizedSize, signal) {
+    const query = normalizedSize === 'default' ? '' : `?size=${normalizedSize}`;
+    try {
+      const cf = await fetchCloudflare(`/api/art/${characterId}${query}`, signal);
+      if (cf) {
+        announce(characterId, 'cloudflare', upstreamOrigin);
+        return cf;
+      }
+      if (query) {
+        const cfDefault = await fetchCloudflare(`/api/art/${characterId}`, signal);
+        if (cfDefault) {
+          announce(characterId, 'cloudflare', upstreamOrigin);
+          return cfDefault;
+        }
+      }
+    } catch {
+      // Offline or unreachable upstream -> fall through cleanly.
+    }
+    return null;
+  }
+
   return {
     mode,
-    async resolveCharacter(size, signal) {
-      const normalizedSize = size && size in CHARACTER_SIZE_FILES ? size : 'default';
-      const query = normalizedSize === 'default' ? '' : `?size=${normalizedSize}`;
+    async resolveCharacter(size, signal, rawCharacterId = DEFAULT_CHARACTER_ID) {
+      const characterId = isCharacterId(rawCharacterId) ? rawCharacterId : DEFAULT_CHARACTER_ID;
+      const normalizedSize = size === 'sm' || size === 'md' || size === 'lg' ? size : 'default';
 
-      if (mode === 'cloudflare') {
-        try {
-          const cf = await fetchCloudflare(`/api/art/mikiru${query}`, signal);
-          if (cf) {
-            announce('cloudflare', upstreamOrigin);
-            return cf;
-          }
-          // Try unsized endpoint if upstream only serves /api/art/mikiru.
-          if (query) {
-            const cfDefault = await fetchCloudflare('/api/art/mikiru', signal);
-            if (cfDefault) {
-              announce('cloudflare', upstreamOrigin);
-              return cfDefault;
-            }
-          }
-        } catch {
-          // Offline or unreachable upstream -> fall back cleanly below.
-        }
+      if (mode === 'auto') {
+        const localArt = await tryLocal(characterId, normalizedSize);
+        if (localArt) return localArt;
+        const cfArt = await tryCloudflare(characterId, normalizedSize, signal);
+        if (cfArt) return cfArt;
+      } else if (mode === 'cloudflare') {
+        const cfArt = await tryCloudflare(characterId, normalizedSize, signal);
+        if (cfArt) return cfArt;
+        const localArt = await tryLocal(characterId, normalizedSize);
+        if (localArt) return localArt;
+      } else if (mode === 'local') {
+        const localArt = await tryLocal(characterId, normalizedSize);
+        if (localArt) return localArt;
       }
 
-      if (mode === 'cloudflare' || mode === 'local') {
-        const localFile = CHARACTER_SIZE_FILES[normalizedSize];
-        const localArt = (await readLocalAsset(localFile)) ?? (localFile !== 'mikiru.webp' ? await readLocalAsset('mikiru.webp') : null);
-        if (localArt) {
-          announce('local', mode === 'cloudflare' ? 'Cloudflare unreachable; fell back to .local/worker/assets' : '.local/worker/assets');
-          return localArt;
-        }
-      }
-
-      announce('fixture', mode === 'fixture' ? 'offline synthetic 64px' : `${mode} unavailable; fell back to synthetic 64px`);
-      return await fixtureResponse();
+      announce(characterId, 'fixture', mode === 'fixture' ? 'offline synthetic 64px' : `${mode} unavailable; fell back to synthetic 64px`);
+      return await fixtureResponse(characterId);
     },
 
     async resolveScene(name, signal) {
       if (!SCENE_ART_NAME.test(name)) return null;
-      if (mode === 'cloudflare') {
+      if (mode === 'auto' || mode === 'local') {
+        const localScene = await readDiskAsset(localAssetsDir, `scene-${name}.webp`, 'local');
+        if (localScene) return localScene;
+      }
+      if (mode === 'auto' || mode === 'cloudflare') {
         try {
-          return await fetchCloudflare(`/api/art/scene/${name}`, signal);
+          const cfScene = await fetchCloudflare(`/api/art/scene/${name}`, signal);
+          if (cfScene) return cfScene;
         } catch {
-          // Fall through to local check if offline.
+          // Fall through cleanly.
         }
       }
-      if (mode === 'cloudflare' || mode === 'local') {
-        return await readLocalAsset(`scene-${name}.webp`);
+      if (mode === 'cloudflare') {
+        return await readDiskAsset(localAssetsDir, `scene-${name}.webp`, 'local');
       }
       return null;
     },

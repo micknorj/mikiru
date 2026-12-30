@@ -1,3 +1,4 @@
+import { DEFAULT_CHARACTER_ID, type CharacterId } from '../shared/characters.ts';
 import { characterArtUrl, sceneArtUrl } from './api.ts';
 
 function selectCharacterArtSize(): 'sm' | 'md' | 'lg' {
@@ -10,6 +11,7 @@ function selectCharacterArtSize(): 'sm' | 'md' | 'lg' {
 type LandingArtwork = {
   surface: HTMLDivElement;
   image: HTMLImageElement;
+  setCharacter: (characterId: CharacterId) => void;
   cancelMotion: () => void;
   dispose: () => void;
 };
@@ -17,9 +19,13 @@ type LandingArtwork = {
 /**
  * Landing-only character portrait using viewport-appropriate Cloudflare WebP derivatives.
  * Chat uses lightweight environmental ambience + optional supporting scene art instead
- * of keeping a heavy blurred 3000px character image behind scrolling messages.
+ * of keeping a heavy blurred character image behind scrolling messages.
  */
-export function createLandingArtwork(slot: HTMLElement, apiBase: URL | null): LandingArtwork {
+export function createLandingArtwork(
+  slot: HTMLElement,
+  apiBase: URL | null,
+  initialCharacterId: CharacterId = DEFAULT_CHARACTER_ID,
+): LandingArtwork {
   const surface = document.createElement('div');
   surface.className = 'artwork';
   surface.setAttribute('aria-hidden', 'true');
@@ -36,6 +42,8 @@ export function createLandingArtwork(slot: HTMLElement, apiBase: URL | null): La
 
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   let activeAnimation: Animation | undefined;
+  let loadEpoch = 0;
+  let currentCharacterId: CharacterId | null = null;
 
   const cancelMotion = () => {
     activeAnimation?.cancel();
@@ -44,35 +52,54 @@ export function createLandingArtwork(slot: HTMLElement, apiBase: URL | null): La
   const onReducedChange = () => cancelMotion();
   reduced.addEventListener('change', onReducedChange);
 
-  image.onload = async () => {
-    try {
-      await image.decode();
-      surface.classList.add('is-ready');
-      slot.classList.add('is-ready');
-      if (!reduced.matches) {
-        activeAnimation = surface.animate(
-          [{ opacity: 0 }, { opacity: 1 }],
-          { duration: 280, easing: 'ease-out' },
-        );
-      }
-    } catch {
-      image.hidden = true;
-    }
-  };
-  image.onerror = () => {
+  const loadCharacter = (characterId: CharacterId) => {
+    if (currentCharacterId === characterId) return;
+    currentCharacterId = characterId;
+    const epoch = ++loadEpoch;
     cancelMotion();
-    image.hidden = true;
+    surface.classList.remove('is-ready');
+    slot.classList.remove('is-ready');
+
+    const url = characterArtUrl(apiBase, selectCharacterArtSize(), characterId);
+    if (!url) {
+      image.hidden = true;
+      return;
+    }
+    image.hidden = false;
+    image.onload = async () => {
+      if (epoch !== loadEpoch) return;
+      try {
+        await image.decode();
+        if (epoch !== loadEpoch) return;
+        surface.classList.add('is-ready');
+        slot.classList.add('is-ready');
+        if (!reduced.matches) {
+          activeAnimation = surface.animate(
+            [{ opacity: 0 }, { opacity: 1 }],
+            { duration: 280, easing: 'ease-out' },
+          );
+        }
+      } catch {
+        if (epoch === loadEpoch) image.hidden = true;
+      }
+    };
+    image.onerror = () => {
+      if (epoch !== loadEpoch) return;
+      cancelMotion();
+      image.hidden = true;
+    };
+    image.src = url;
   };
 
-  const url = characterArtUrl(apiBase, selectCharacterArtSize());
-  if (url) image.src = url;
-  else image.hidden = true;
+  loadCharacter(initialCharacterId);
 
   return {
     surface,
     image,
+    setCharacter: loadCharacter,
     cancelMotion,
     dispose() {
+      loadEpoch++;
       cancelMotion();
       reduced.removeEventListener('change', onReducedChange);
     },

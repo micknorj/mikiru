@@ -31,8 +31,8 @@ export function workingMemory(memory: StructuredMemory): StructuredMemory {
   return { version: 1, items: memory.items.filter(i => i.status === 'active') };
 }
 
-export function conversationText(turns: CommittedTurn[]) {
-  return turns.map(t => ({ user: t.user.text, mikiru: t.assistant.text }));
+export function conversationText(turns: CommittedTurn[], assistantKey = 'mikiru') {
+  return turns.map(t => ({ user: t.user.text, [assistantKey]: t.assistant.text }));
 }
 
 const memoryColumns = ['id', 'category', 'text', 'importance', 'confidence', 'sensitivity', 'firstSeenAt', 'lastUpdatedAt', 'lastRelevantAt', 'repetitionCount', 'status'] as const;

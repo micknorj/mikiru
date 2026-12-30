@@ -2,16 +2,27 @@ import { readFile, writeFile, mkdir, realpath, readdir, lstat, unlink } from 'no
 import { resolve, relative, join, isAbsolute, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import sharp from 'sharp';
+import { CHARACTER_IDS } from '../src/shared/characters.ts';
 import { validateRuntime, validateArtwork, SCENE_ART_NAME } from '../src/backend/private-content.ts';
 import { artworkFixture } from '../tests/artwork-fixture.mjs';
 
 const root = resolve(import.meta.dirname, '..');
-const ALLOWED_ASSET_NAME = /^(?:mikiru(?:-(?:sm|md|lg))?|scene-[a-z0-9][a-z0-9-]{0,39})\.webp$/;
+const ALLOWED_ASSET_NAME = /^(?:(?:mikiru|marin)(?:-(?:sm|md|lg))?|scene-[a-z0-9][a-z0-9-]{0,39})\.webp$/;
 
-const CHARACTER_DERIVATIVES = [
-  { name: 'mikiru-sm.webp', maxDim: 640, quality: 84 },
-  { name: 'mikiru-md.webp', maxDim: 960, quality: 85 },
-  { name: 'mikiru-lg.webp', maxDim: 1600, quality: 86 },
+const DEFAULT_RUNTIME_PATHS = {
+  mikiru: '.private/spec-mikiru.md',
+  marin: '.private/spec-marin.md',
+};
+
+const DEFAULT_ART_PATHS = {
+  mikiru: '.private/character.webp',
+  marin: '.private/marin.webp',
+};
+
+const CHARACTER_DERIVATIVE_SPECS = [
+  { suffix: 'sm', maxDim: 640, quality: 84 },
+  { suffix: 'md', maxDim: 960, quality: 85 },
+  { suffix: 'lg', maxDim: 1600, quality: 86 },
 ];
 
 async function rejectLink(path) {
@@ -68,11 +79,22 @@ export async function prepareWorker({
   fixture = false,
   dev = false,
   target = '.local/worker',
-  runtimePath = '.private/runtime-compact.md',
-  artPath = '.private/character.webp',
+  runtimePath,
+  runtimePaths,
+  artPath,
+  artPaths,
   sceneDir,
   env = process.env,
 } = {}) {
+  const resolvedRuntimes = {
+    mikiru: runtimePaths?.mikiru ?? runtimePath ?? DEFAULT_RUNTIME_PATHS.mikiru,
+    marin: runtimePaths?.marin ?? runtimePath ?? DEFAULT_RUNTIME_PATHS.marin,
+  };
+  const resolvedArt = {
+    mikiru: artPaths?.mikiru ?? artPath ?? DEFAULT_ART_PATHS.mikiru,
+    marin: artPaths?.marin ?? artPath ?? DEFAULT_ART_PATHS.marin,
+  };
+
   const directory = resolve(root, target);
   const outputRoot = resolve(root, '.local');
   const child = relative(outputRoot, directory);
@@ -91,23 +113,37 @@ export async function prepareWorker({
 
   const assets = join(directory, 'assets');
   await rejectLink(assets);
-  const plannedFiles = [
-    'mikiru.webp',
-    ...CHARACTER_DERIVATIVES.map(d => d.name),
-  ];
+  const plannedFiles = CHARACTER_IDS.flatMap(id => [
+    `${id}.webp`,
+    ...CHARACTER_DERIVATIVE_SPECS.map(d => `${id}-${d.suffix}.webp`),
+  ]);
+  const runtimeFiles = CHARACTER_IDS.map(id => `runtime-${id}.txt`);
   for (const path of [
     ...plannedFiles.map(name => join(assets, name)),
-    ...['runtime.txt', 'entry.ts', 'wrangler.json'].map(name => join(directory, name)),
+    ...[...runtimeFiles, 'entry.ts', 'wrangler.json'].map(name => join(directory, name)),
   ]) {
     await rejectLink(path);
   }
 
-  const runtime = fixture ? 'LOCAL_TECHNICAL_FIXTURE' : validateRuntime(await readFile(resolve(root, runtimePath)));
-  let artwork;
-  try {
-    artwork = fixture ? new Uint8Array(artworkFixture) : validateArtwork(await readFile(resolve(root, artPath)));
-  } catch (error) {
-    if (error.code !== 'ENOENT' || !dev) throw new Error('PRIVATE_WEBP_REQUIRED');
+  const runtimes = {};
+  for (const id of CHARACTER_IDS) {
+    runtimes[id] = fixture
+      ? `LOCAL_TECHNICAL_FIXTURE_${id.toUpperCase()}`
+      : validateRuntime(await readFile(resolve(root, resolvedRuntimes[id])));
+  }
+
+  const artworks = {};
+  for (const id of CHARACTER_IDS) {
+    try {
+      artworks[id] = fixture
+        ? new Uint8Array(artworkFixture)
+        : validateArtwork(await readFile(resolve(root, resolvedArt[id])));
+    } catch (error) {
+      if (error.code !== 'ENOENT' || !dev) {
+        const reason = error?.code === 'ENOENT' ? 'missing' : 'not valid WebP bytes';
+        throw new Error(`PRIVATE_WEBP_REQUIRED (${resolvedArt[id]}: ${reason})`);
+      }
+    }
   }
 
   await mkdir(assets, { recursive: true });
@@ -117,24 +153,28 @@ export async function prepareWorker({
   }
 
   const writtenAssets = new Set();
-  if (artwork) {
+  for (const id of CHARACTER_IDS) {
+    const artwork = artworks[id];
+    if (!artwork) continue;
     let defaultBytes = artwork;
-    for (const derivative of CHARACTER_DERIVATIVES) {
-      const encoded = await encodeDerivative(artwork, derivative.maxDim, derivative.quality);
-      await rejectLink(join(assets, derivative.name));
-      await writeFile(join(assets, derivative.name), encoded);
-      writtenAssets.add(derivative.name);
-      if (derivative.name === 'mikiru-lg.webp') defaultBytes = encoded;
+    for (const spec of CHARACTER_DERIVATIVE_SPECS) {
+      const name = `${id}-${spec.suffix}.webp`;
+      const encoded = await encodeDerivative(artwork, spec.maxDim, spec.quality);
+      await rejectLink(join(assets, name));
+      await writeFile(join(assets, name), encoded);
+      writtenAssets.add(name);
+      if (spec.suffix === 'lg') defaultBytes = encoded;
     }
-    await writeFile(join(assets, 'mikiru.webp'), defaultBytes);
-    writtenAssets.add('mikiru.webp');
-  } else if (existingAssets.length) {
+    await writeFile(join(assets, `${id}.webp`), defaultBytes);
+    writtenAssets.add(`${id}.webp`);
+  }
+  if (!writtenAssets.size && existingAssets.length) {
     throw new Error('STALE_PRIVATE_ARTWORK');
   }
 
   const effectiveSceneDir = fixture
     ? null
-    : resolve(root, sceneDir ?? dirname(artPath));
+    : resolve(root, sceneDir ?? dirname(resolvedArt.mikiru));
   if (effectiveSceneDir) {
     const scenes = await collectSceneArtwork(effectiveSceneDir);
     for (const scene of scenes) {
@@ -145,14 +185,16 @@ export async function prepareWorker({
     }
   }
 
-  // Clean up any stale previously generated scene WebP derivatives.
+  // Clean up any stale previously generated WebP derivatives.
   for (const name of existingAssets) {
     if (!writtenAssets.has(name)) {
       await unlink(join(assets, name));
     }
   }
 
-  await writeFile(join(directory, 'runtime.txt'), runtime, { mode: 0o600 });
+  for (const id of CHARACTER_IDS) {
+    await writeFile(join(directory, `runtime-${id}.txt`), runtimes[id], { mode: 0o600 });
+  }
   const worker = relative(directory, join(root, 'src/backend/worker.ts')).replaceAll('\\', '/');
   const fixtureModule = relative(directory, join(root, 'src/backend/fixture.ts')).replaceAll('\\', '/');
   const workerOptions = fixture
@@ -160,7 +202,14 @@ export async function prepareWorker({
     : '';
   await writeFile(
     join(directory, 'entry.ts'),
-    `import runtime from './runtime.txt';\nimport { createWorker } from '${worker}';\n${fixture ? `import { fixtureProvider } from '${fixtureModule}';\n` : ''}export default createWorker(runtime${workerOptions ? `, ${workerOptions}` : ''});\n`,
+    [
+      "import mikiruRuntime from './runtime-mikiru.txt';",
+      "import marinRuntime from './runtime-marin.txt';",
+      `import { createWorker } from '${worker}';`,
+      ...(fixture ? [`import { fixtureProvider } from '${fixtureModule}';`] : []),
+      `export default createWorker({ mikiru: mikiruRuntime, marin: marinRuntime }${workerOptions ? `, ${workerOptions}` : ''});`,
+      '',
+    ].join('\n'),
   );
 
   const config = JSON.parse(await readFile(join(root, 'wrangler.json'), 'utf8'));
@@ -195,8 +244,11 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '')).href) {
   try {
     await prepareWorker();
     console.log('Private Worker inputs prepared locally. No deployment performed.');
-  } catch {
-    console.error('Worker preparation failed. Check the private runtime and WebP inputs.');
+  } catch (error) {
+    const detail = error instanceof Error && /^PRIVATE_WEBP_REQUIRED\b/.test(error.message)
+      ? ` (${error.message})`
+      : '';
+    console.error(`Worker preparation failed${detail}. Check the private spec-mikiru.md, spec-marin.md, and WebP inputs.`);
     process.exitCode = 1;
   }
 }

@@ -8,24 +8,22 @@ type AboutModal = {
 
 /**
  * Shared-design About dialog (`dialog.about` + `.about-copy` + `.about-close`)
- * driven purely by ../design/src/base.css properties and native CSS transitions
- * (no custom Mikiru dialog overrides, no JS WAAPI open/close animation).
+ * driven purely by ../design/src/base.css properties and native CSS transitions.
+ * Opens straight into concise paragraphs and credit line with accessible `aria-label`.
  */
 export function createAboutModal(): AboutModal {
   const dialog = node('dialog', 'about');
+  dialog.setAttribute('aria-label', 'About');
+
   const closeButton = button('about-close', '×');
   closeButton.setAttribute('aria-label', 'Close');
 
   const copy = node('div', 'about-copy');
 
-  const title = node('h2', '', 'About Mikiru');
-  title.id = 'about-title';
-  dialog.setAttribute('aria-labelledby', title.id);
-
   const intro = node(
     'p',
     '',
-    'Mikiru is a character-chat web app from Mick’s Lab. Conversations evolve over time through local working memory, mood, and relationship state.',
+    'Mikiru is a character-chat web app from Mick’s Lab featuring Mikiru and Marin Kitagawa. Each character keeps separate local working memory, mood, and relationship state, and you can switch characters anytime from the chat options menu.',
   );
 
   const privacy = node(
@@ -37,7 +35,7 @@ export function createAboutModal(): AboutModal {
   const reset = node(
     'p',
     '',
-    'Resetting from the chat options menu beside Send, or typing “reset yourself” in chat, clears local chats, memory, and progress while keeping your Scene Detail preference. Resetting cannot erase messages already processed upstream.',
+    'Resetting from the chat options menu beside Send, or typing “reset yourself” in chat, clears only the active character’s local chats, memory, and progress while keeping other characters and your Scene Detail preference. Resetting cannot erase messages already processed upstream. Alternate fan characters such as Marin Kitagawa are unofficial and excluded from original-work ownership claims.',
   );
 
   const credit = node('p', '', "© 2026 micknorj · Mick's Lab · ");
@@ -47,7 +45,7 @@ export function createAboutModal(): AboutModal {
   github.rel = 'noopener noreferrer';
   credit.append(github);
 
-  copy.append(title, intro, privacy, reset, credit);
+  copy.append(intro, privacy, reset, credit);
   dialog.append(closeButton, copy);
 
   let previousFocus: HTMLElement | null = null;

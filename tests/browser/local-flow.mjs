@@ -60,7 +60,7 @@ await once(server, 'listening');
 const api = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true });
 
-const readState = page => page.evaluate(async () => {
+const readState = (page, characterId = 'mikiru') => page.evaluate(async (charId) => {
   const db = await new Promise((resolve, reject) => {
     const r = indexedDB.open('mikiru');
     r.onsuccess = () => resolve(r.result);
@@ -69,7 +69,9 @@ const readState = page => page.evaluate(async () => {
   try {
     const tx = db.transaction(['meta', 'turns', 'memory', 'characterState'], 'readonly');
     const read = (store, all = false) => new Promise((resolve, reject) => {
-      const r = all ? tx.objectStore(store).getAll() : tx.objectStore(store).get('current');
+      const r = all
+        ? tx.objectStore(store).getAll(IDBKeyRange.bound([charId, 0], [charId, Number.MAX_SAFE_INTEGER]))
+        : tx.objectStore(store).get(charId);
       r.onsuccess = () => resolve(r.result);
       r.onerror = () => reject(r.error);
     });
@@ -78,7 +80,7 @@ const readState = page => page.evaluate(async () => {
   } finally {
     db.close();
   }
-});
+}, characterId);
 
 const input = page => page.getByRole('textbox', { name: 'Message' });
 const send = async (page, text) => { await input(page).fill(text); await input(page).press('Enter'); };
@@ -129,7 +131,8 @@ try {
   assert.equal(await page.locator('.message-text b').count(), 0, 'strict textContent literal rendering');
 
   let state = await readState(page);
-  assert.equal(state.meta.schemaVersion, 2);
+  assert.equal(state.meta.schemaVersion, 3);
+  assert.equal(state.meta.characterId, 'mikiru');
   assert.equal(state.meta.revision, 1);
   assert.equal(state.memory.items[0].text, 'The user is called Pat');
   assert.equal(state.relationship.familiarity, 1);
@@ -206,10 +209,56 @@ try {
   assert.equal(state.meta.revision, 0);
   assert.equal(state.meta.awakeUntil, null);
 
-  // Multi-tab Web Locks + BroadcastChannel coordination.
+  // Multi-character switching via left-of-Send options menu: Marin Kitagawa isolation, draft preservation,
+  // per-character Reset Marin (Mikiru stays intact), Landing swap, and reload persistence.
   await page.clock.setSystemTime(new Date('2026-10-06T05:00:00Z'));
-  await send(page, 'Awake turn.');
+  await send(page, 'Awake turn for Mikiru.');
   await replies(page, 1);
+  await input(page).fill('Mikiru saved draft');
+
+  await page.getByRole('button', { name: 'Chat options' }).click();
+  await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+  await page.locator('dialog.character-dialog[open]').waitFor();
+  await page.locator('button[data-character-choice="marin"]').click();
+  await page.waitForFunction(() => document.documentElement.dataset.character === 'marin' && document.querySelectorAll('.mikiru-message').length === 0);
+  assert.equal(await input(page).inputValue(), '', 'Marin starts with clean composer');
+  assert.equal(await page.locator('.brand-home').innerText(), 'Marin');
+
+  await send(page, 'Hey Marin, talking cosplay!');
+  await replies(page, 1);
+  assert.equal(await page.locator('.mikiru-message .message-speaker').first().innerText(), 'Marin');
+
+  // Reload remembers Marin directly without losing Mikiru's saved chat.
+  await page.reload();
+  await replies(page, 1);
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.character), 'marin');
+  assert.equal(await page.locator('.brand-home').innerText(), 'Marin');
+
+  // Visiting Landing from Marin header shows Marin. title & Marin art.
+  await page.getByRole('button', { name: 'Marin Home' }).click();
+  await page.locator('.landing-title').waitFor();
+  assert.equal(await page.locator('.landing-title').innerText(), 'Marin.');
+  assert.match(await page.locator('.portrait').getAttribute('src') ?? '', /\/api\/art\/marin\?size=/);
+  await page.getByRole('button', { name: 'Continue chatting' }).click();
+  await replies(page, 1);
+
+  // Reset Marin clears ONLY Marin; Mikiru's turn stays 100% intact.
+  await page.getByRole('button', { name: 'Chat options' }).click();
+  await page.getByRole('menuitem', { name: 'Reset Marin…' }).click();
+  await page.getByRole('heading', { name: 'Reset Marin?' }).waitFor();
+  await page.getByRole('button', { name: 'Reset', exact: true }).click();
+  await page.waitForFunction(() => document.querySelectorAll('.transcript .message').length === 0 && !document.querySelector('.input').disabled);
+  const marinAfterReset = await readState(page, 'marin');
+  const mikiruStillIntact = await readState(page, 'mikiru');
+  assert.equal(marinAfterReset.turns.length, 0);
+  assert.equal(mikiruStillIntact.turns.length, 1);
+
+  // Switch back to Mikiru and continue multi-tab Web Locks + BroadcastChannel coordination.
+  await page.getByRole('button', { name: 'Chat options' }).click();
+  await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+  await page.locator('button[data-character-choice="mikiru"]').click();
+  await page.waitForFunction(() => document.documentElement.dataset.character === 'mikiru' && document.querySelectorAll('.mikiru-message').length === 1);
+
   const second = await open();
   await second.clock.setSystemTime(new Date('2026-10-06T05:00:00Z'));
   await replies(second, 1);

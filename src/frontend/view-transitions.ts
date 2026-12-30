@@ -87,8 +87,10 @@ export function createViewTransitions(options: {
       if (settled) return;
       settled = true;
       if (activeCancel === cancel) activeCancel = null;
-      cleanupDom();
+      // Hide outgoing view BEFORE releasing WAAPI animations and transition layout
+      // so neither view blinks back to opacity 1 or snaps for a frame on completion.
       if (completed) applyView();
+      cleanupDom();
       resolveDone(completed);
     };
 

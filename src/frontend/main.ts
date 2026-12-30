@@ -1,5 +1,6 @@
 import './styles/base.css';
 import './style.css';
+import { CHARACTERS, type CharacterId } from '../shared/characters.ts';
 import { Api, apiBase } from './api.ts';
 import { createLandingArtwork } from './artwork.ts';
 import { Controller } from './controller.ts';
@@ -9,6 +10,7 @@ import { Settings, SETTINGS_KEY } from './settings.ts';
 import { Storage } from './storage.ts';
 import { TurnstileClient } from './turnstile.ts';
 import { createAboutModal } from './views/about-modal.ts';
+import { createCharacterModal } from './views/character-modal.ts';
 import { createChatView, type BackgroundActivity } from './views/chat-view.ts';
 import { createComposer, isResetCommand } from './views/composer.ts';
 import { createLandingView } from './views/landing-view.ts';
@@ -17,6 +19,23 @@ import { createViewTransitions } from './view-transitions.ts';
 import { LIMITS } from '../shared/config.ts';
 import { validateUserDraft } from '../shared/context.ts';
 import { moodGlowFromState } from '../shared/mood-tint.ts';
+
+const settings = new Settings({
+  getItem: key => localStorage.getItem(key),
+  setItem: (key, value) => localStorage.setItem(key, value),
+});
+
+function applyCharacterTheme(characterId: CharacterId): void {
+  const profile = CHARACTERS[characterId];
+  document.documentElement.dataset.character = characterId;
+  document.title = profile.pageTitle;
+  const metaTheme = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.content = profile.themeColor;
+}
+
+// Apply persisted character synchronously before first view render to prevent palette flash on reload.
+let activeCharacterId: CharacterId = settings.activeCharacter;
+applyCharacterTheme(activeCharacterId);
 
 const app = document.querySelector<HTMLElement>('#app')!;
 const base = apiBase();
@@ -27,10 +46,6 @@ const api = new Api(
   LIMITS.API_TIMEOUT_MS,
   turnstile.enabled ? signal => turnstile.token(signal) : undefined,
 );
-const settings = new Settings({
-  getItem: key => localStorage.getItem(key),
-  setItem: (key, value) => localStorage.setItem(key, value),
-});
 
 const storage = new Storage();
 let tabs: MultiTab | null = null;
@@ -73,16 +88,20 @@ function scheduleGlowIdle(): void {
 
 const backendWarning = api.base ? '' : 'Chat is unavailable right now.';
 
-const landingView = createLandingView({
+const landingView = createLandingView(CHARACTERS[activeCharacterId], {
   onEnter: () => { void navigation.show('chat'); },
   onAbout: () => aboutModal.open(),
 });
 
-const artwork = createLandingArtwork(landingView.artSlot, api.base);
+const artwork = createLandingArtwork(landingView.artSlot, api.base, activeCharacterId);
 
 const composer = createComposer(settings, {
   onSubmit: text => { void controller?.send(text); },
-  onResetCommand: () => resetModal.open(),
+  onSwitchCharacter: () => {
+    if (!controller || controller.resetting) return;
+    characterModal.open(controller.characterId);
+  },
+  onResetCommand: () => resetModal.open(CHARACTERS[activeCharacterId]),
   onStop: () => {
     controller?.stop();
     clearGlowSettleTimer();
@@ -93,6 +112,7 @@ const composer = createComposer(settings, {
   },
   onDraftChange: text => {
     if (!controller) return;
+    controller.setDraft(text);
     if (isResetCommand(text) || !text.trim()) {
       controller.setInputError('');
     } else {
@@ -105,7 +125,7 @@ const composer = createComposer(settings, {
   },
 });
 
-const chatView = createChatView(composer, api.base, {
+const chatView = createChatView(CHARACTERS[activeCharacterId], composer, api.base, {
   onHome: () => { void navigation.show('landing'); },
   onAbout: () => aboutModal.open(),
   onRetry: () => { void controller?.retry(); },
@@ -120,6 +140,36 @@ const chatView = createChatView(composer, api.base, {
   onLoadOlder: () => { void controller?.loadOlderTurns(); },
   onReplySettled: () => {
     scheduleGlowIdle();
+  },
+});
+
+async function switchActiveCharacter(nextId: CharacterId): Promise<void> {
+  if (!controller || controller.resetting || nextId === activeCharacterId) return;
+  const previousDraft = composer.value();
+  activeCharacterId = nextId;
+  settings.setActiveCharacter(nextId);
+  applyCharacterTheme(nextId);
+  artwork.setCharacter(nextId);
+  composer.setValue(controller.getDraft(nextId));
+  clearGlowSettleTimer();
+  bgActivity = 'idle';
+  wasInFlight = false;
+
+  const state = await controller.switchCharacter(nextId, previousDraft);
+  if (controller.characterId !== nextId) return;
+  lastTurnCount = state?.meta.turnCount ?? 0;
+  composer.setValue(controller.getDraft(nextId));
+  render();
+  if (!chatView.element.hidden) {
+    chatView.scrollToBottom();
+    composer.focus();
+  }
+}
+
+const characterModal = createCharacterModal(api.base, {
+  onSelect: nextId => { void switchActiveCharacter(nextId); },
+  onClose: () => {
+    if (!chatView.element.hidden) composer.focus();
   },
 });
 
@@ -148,7 +198,7 @@ const resetModal = createResetModal({
 
 const aboutModal = createAboutModal();
 
-app.append(chatView.ambience, landingView.element, chatView.element, resetModal.dialog, aboutModal.dialog);
+app.append(chatView.ambience, landingView.element, chatView.element, characterModal.dialog, resetModal.dialog, aboutModal.dialog);
 
 const viewTransitions = createViewTransitions({
   app,
@@ -179,11 +229,11 @@ const navigation = new Navigation(viewTransitions, {
       chatView.element.hidden = false;
       composer.resize();
       chatView.scrollToBottom();
-      if (!aboutModal.dialog.open && !resetModal.dialog.open) composer.focus();
+      if (!aboutModal.dialog.open && !resetModal.dialog.open && !characterModal.dialog.open) composer.focus();
       return;
     }
     landingView.element.hidden = false;
-    if (!aboutModal.dialog.open && !resetModal.dialog.open) landingView.focusPrimary();
+    if (!aboutModal.dialog.open && !resetModal.dialog.open && !characterModal.dialog.open) landingView.focusPrimary();
   },
 });
 
@@ -192,6 +242,7 @@ function canSendMessage(): boolean {
     !!api.base &&
     !!controller?.state &&
     !controller.resetting &&
+    !controller.switching &&
     !fatal &&
     navigator.onLine &&
     (!controller.pending || controller.pending.status === 'failed')
@@ -200,6 +251,8 @@ function canSendMessage(): boolean {
 
 function render(): void {
   const c = controller;
+  const characterId = c?.characterId ?? activeCharacterId;
+  const character = CHARACTERS[characterId];
   const state = c?.state ?? null;
   const pending = c?.pending ?? null;
   const inFlight = !!pending && pending.status !== 'failed';
@@ -217,15 +270,17 @@ function render(): void {
   lastTurnCount = turnCount;
 
   landingView.update({
+    character,
     label: landingAction(state),
     ready: historyReady,
-    disabled: !historyReady || !!c?.resetting || (!state && !fatal),
+    disabled: !historyReady || !!c?.resetting || !!c?.switching || (!state && !fatal),
     fatal,
   });
 
-  chatView.setBackgroundGlow(moodGlowFromState(c?.activeMood), bgActivity);
+  chatView.setBackgroundGlow(moodGlowFromState(c?.activeMood, characterId), bgActivity);
 
   chatView.update({
+    character,
     state,
     pending,
     sleepNotice: c?.sleepNotice ?? null,
@@ -233,13 +288,14 @@ function render(): void {
     loadingOlder: c?.loadingOlder ?? false,
     error: c?.error ?? '',
     online: navigator.onLine,
-    resetting: !!c?.resetting,
+    resetting: !!c?.resetting || !!c?.switching,
   });
 
   const composerError = pending?.status === 'failed' && c?.errorKind === 'request' ? '' : (c?.error ?? '');
 
   composer.update({
-    disabled: !!c?.resetting,
+    characterName: character.displayName,
+    disabled: !!c?.resetting || !!c?.switching,
     canSend: canSendMessage(),
     inFlight,
     statusText: fatal || composerError || backendWarning || warning,
@@ -264,6 +320,7 @@ const onPageHide = (event: PageTransitionEvent) => {
     artwork.dispose();
     chatView.dispose();
     composer.dispose();
+    characterModal.dispose();
     aboutModal.dispose();
     resetModal.dispose();
     window.removeEventListener('storage', onStorage);
@@ -278,7 +335,7 @@ const onPageShow = (event: PageTransitionEvent) => {
   if (!event.persisted || !controller) return;
   const epoch = entryEpoch;
   historyReady = false;
-  void controller.initialize()
+  void controller.initialize(activeCharacterId)
     .then(() => {
       if (epoch !== entryEpoch) return;
       fatal = '';
@@ -287,7 +344,7 @@ const onPageShow = (event: PageTransitionEvent) => {
     })
     .catch(() => {
       if (epoch !== entryEpoch) return;
-      fatal = 'Local data could not be opened. Open the options menu or send "reset yourself" to clear Mikiru data.';
+      fatal = 'Local data could not be opened. Open the options menu or send "reset yourself" to clear local data.';
       void navigation.show('landing', { instant: true });
     })
     .finally(() => {
@@ -312,13 +369,14 @@ try {
     storage,
     api,
     tabs,
+    initialCharacterId: activeCharacterId,
     changed: render,
     onDraftRestored: draft => {
       if (!composer.value().trim()) composer.setValue(draft);
     },
     descriptions: () => settings.descriptions,
   });
-  await controller.initialize();
+  await controller.initialize(activeCharacterId);
   if (initialEntry === entryEpoch) {
     historyReady = true;
     lastTurnCount = controller.state?.meta.turnCount ?? 0;
@@ -335,7 +393,7 @@ try {
 } catch {
   if (initialEntry === entryEpoch) {
     fatal = controller
-      ? 'Local data could not be opened. Open the options menu or send "reset yourself" to clear Mikiru data.'
+      ? 'Local data could not be opened. Open the options menu or send "reset yourself" to clear local data.'
       : 'Use a current browser with IndexedDB, Web Locks and BroadcastChannel enabled.';
     if (!controller) landingView.enterButton.disabled = true;
   }

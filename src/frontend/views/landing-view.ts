@@ -1,19 +1,30 @@
+import type { CharacterProfile } from '../../shared/characters.ts';
 import { button, node } from './dom.ts';
 
 type LandingView = {
   element: HTMLElement;
   artSlot: HTMLDivElement;
   enterButton: HTMLButtonElement;
-  update(options: { label: string; ready: boolean; disabled: boolean; fatal: string }): void;
+  update(options: {
+    character: CharacterProfile;
+    label: string;
+    ready: boolean;
+    disabled: boolean;
+    fatal: string;
+  }): void;
   focusPrimary(): void;
 };
 
-export function createLandingView(handlers: { onEnter: () => void; onAbout: () => void }): LandingView {
+export function createLandingView(
+  initialCharacter: CharacterProfile,
+  handlers: { onEnter: () => void; onAbout: () => void },
+): LandingView {
   const element = node('section', 'landing');
-  element.setAttribute('aria-label', 'Mikiru');
+  element.setAttribute('aria-label', initialCharacter.displayName);
 
   const intro = node('div', 'intro');
-  intro.append(node('h1', 'brand landing-title', 'Mikiru.'));
+  const title = node('h1', 'brand landing-title', initialCharacter.landingTitle);
+  intro.append(title);
 
   const actions = node('div', 'landing-actions');
   const enterButton = button('primary', 'Start chatting');
@@ -42,7 +53,9 @@ export function createLandingView(handlers: { onEnter: () => void; onAbout: () =
     element,
     artSlot,
     enterButton,
-    update({ label, ready, disabled, fatal }) {
+    update({ character, label, ready, disabled, fatal }) {
+      element.setAttribute('aria-label', character.displayName);
+      title.textContent = character.landingTitle;
       enterButton.textContent = label;
       enterButton.style.visibility = ready ? '' : 'hidden';
       enterButton.setAttribute('aria-busy', String(!ready));

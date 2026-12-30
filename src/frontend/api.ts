@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DEFAULT_CHARACTER_ID, type CharacterId } from '../shared/characters.ts';
 import {
   apiErrorSchema, chatResponseSchema, compactResponseSchema,
   type ChatRequest, type CompactRequest, type ErrorCode,
@@ -36,9 +37,13 @@ export function apiBase(value = import.meta.env?.VITE_API_BASE_URL ?? (import.me
   return url;
 }
 
-export function characterArtUrl(base: URL | null, size: 'sm' | 'md' | 'lg' = 'md'): string | undefined {
+export function characterArtUrl(
+  base: URL | null,
+  size: 'sm' | 'md' | 'lg' = 'md',
+  characterId: CharacterId = DEFAULT_CHARACTER_ID,
+): string | undefined {
   if (!base) return undefined;
-  const url = new URL('api/art/mikiru', base);
+  const url = new URL(`api/art/${characterId}`, base);
   url.searchParams.set('size', size);
   return url.href;
 }

@@ -27,13 +27,14 @@ test('close invalidates an in-flight database open without leaking a connection 
     deletion.onblocked = () => reject(new Error('Leaked opening blocks deletion'));
   });
   const recovered = await storage.initialize(now);
-  assert.equal(recovered.meta.schemaVersion, 2);
+  assert.equal(recovered.meta.schemaVersion, 3);
+  assert.equal(recovered.meta.characterId, 'mikiru');
   assert.equal(recovered.meta.revision, 0);
   assert.deepEqual(recovered.turns, []);
   storage.close();
 });
 
-test('IndexedDB v1 -> v2 migration preserves 100% of existing transcripts, memory, mood, relationship, and sleepSeed', async () => {
+test('IndexedDB v1 -> v3 migration preserves 100% of existing Mikiru transcripts, memory, mood, relationship, and sleepSeed', async () => {
   const factory = new IDBFactory();
   const instanceId = crypto.randomUUID();
   const sleepSeed = crypto.randomUUID();
@@ -90,8 +91,9 @@ test('IndexedDB v1 -> v2 migration preserves 100% of existing transcripts, memor
   });
 
   const storage = new Storage(factory);
-  const migrated = await storage.initialize(now);
-  assert.equal(migrated.meta.schemaVersion, 2);
+  const migrated = await storage.initialize(now, 'mikiru');
+  assert.equal(migrated.meta.schemaVersion, 3);
+  assert.equal(migrated.meta.characterId, 'mikiru');
   assert.equal(migrated.meta.instanceId, instanceId);
   assert.equal(migrated.meta.sleepSeed, sleepSeed);
   assert.equal(migrated.meta.revision, 2);
@@ -103,6 +105,96 @@ test('IndexedDB v1 -> v2 migration preserves 100% of existing transcripts, memor
   assert.deepEqual(migrated.memory, v1Memory);
   assert.deepEqual(migrated.relationship, v1Relationship);
   assert.deepEqual(migrated.mood, v1Mood);
+  storage.close();
+});
+
+test('IndexedDB v2 -> v3 migration preserves 100% of Mikiru data including awakeUntil and isolates Marin cleanly', async () => {
+  const factory = new IDBFactory();
+  const instanceId = crypto.randomUUID();
+  const sleepSeed = crypto.randomUUID();
+  const awakeUntil = '2026-10-05T05:20:00.000Z';
+  const turn1 = {
+    seq: 1,
+    turnId: crypto.randomUUID(),
+    user: { text: 'Still here from v2.', createdAt: now },
+    assistant: { text: 'Good.', createdAt: now },
+    committedAt: now,
+    revisionAfter: 1,
+  };
+  const v2Memory = applyMemory({ version: 1, items: [] }, [newFact('Legacy v2 fact')], now);
+  const v2Relationship = { familiarity: 40, trust: 35, closeness: 25, stage: 'friend' as const };
+  const v2Mood = { ...initialMood(now), positive: 42 };
+
+  await new Promise<void>((resolve, reject) => {
+    const open = factory.open(DB_NAME, 2);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      db.createObjectStore('meta');
+      const turns = db.createObjectStore('turns', { keyPath: 'seq' });
+      turns.createIndex('by_turnId', 'turnId', { unique: true });
+      db.createObjectStore('memory');
+      db.createObjectStore('characterState');
+    };
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction(['meta', 'turns', 'memory', 'characterState'], 'readwrite');
+      tx.objectStore('meta').put({
+        schemaVersion: 2,
+        instanceId,
+        revision: 1,
+        createdAt: now,
+        lastSuccessfulConversationAt: now,
+        compactedThroughSeq: 0,
+        sleepSeed,
+        turnCount: 1,
+        latestSeq: 1,
+        awakeUntil,
+      }, 'current');
+      tx.objectStore('turns').add(turn1);
+      tx.objectStore('memory').put(v2Memory, 'current');
+      tx.objectStore('characterState').put({ relationship: v2Relationship, mood: v2Mood }, 'current');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => reject(tx.error);
+    };
+    open.onerror = () => reject(open.error);
+  });
+
+  const storage = new Storage(factory);
+  const mikiru = await storage.initialize(now, 'mikiru');
+  assert.equal(mikiru.meta.schemaVersion, 3);
+  assert.equal(mikiru.meta.characterId, 'mikiru');
+  assert.equal(mikiru.meta.instanceId, instanceId);
+  assert.equal(mikiru.meta.sleepSeed, sleepSeed);
+  assert.equal(mikiru.meta.awakeUntil, awakeUntil);
+  assert.deepEqual(mikiru.turns, [turn1]);
+  assert.deepEqual(mikiru.memory, v2Memory);
+  assert.deepEqual(mikiru.relationship, v2Relationship);
+  assert.deepEqual(mikiru.mood, v2Mood);
+
+  // Initialize and commit a Marin turn in the same DB, then reset Marin without touching Mikiru.
+  let marin = await storage.initialize(now, 'marin');
+  assert.equal(marin.meta.characterId, 'marin');
+  assert.equal(marin.turns.length, 0);
+  const marinReq = request(marin, 'Hey Marin!');
+  const marinResp = response(marinReq);
+  marinResp.reply = 'Hiii!';
+  marinResp.acceptedStatePatch.memoryOps = [newFact('Likes cosplay')];
+  marin = await storage.commitTurn(marin, marinResp, { id: marinReq.userMessage.id, text: 'Hey Marin!', createdAt: now }, marin.mood, now);
+  assert.equal(marin.turns.length, 1);
+
+  const summariesBefore = await storage.characterSummaries();
+  assert.deepEqual(summariesBefore, {
+    mikiru: { hasSavedChat: true, turnCount: 1 },
+    marin: { hasSavedChat: true, turnCount: 1 },
+  });
+
+  await storage.resetCharacter('marin');
+  const summariesAfter = await storage.characterSummaries();
+  assert.deepEqual(summariesAfter, {
+    mikiru: { hasSavedChat: true, turnCount: 1 },
+    marin: { hasSavedChat: false, turnCount: 0 },
+  });
+  assert.deepEqual(await storage.read(LIMITS.DEFAULT_TURN_WINDOW, 'mikiru'), mikiru);
   storage.close();
 });
 
@@ -154,7 +246,7 @@ test('Storage.reset() rejects cleanly on blocked deleteDatabase instead of hangi
   await storage.initialize(now);
   // Open a competing connection that refuses to close on versionchange.
   const blocker = await new Promise<IDBDatabase>((resolve, reject) => {
-    const r = factory.open(DB_NAME, 2);
+    const r = factory.open(DB_NAME, 3);
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });

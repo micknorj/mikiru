@@ -28,23 +28,33 @@ export async function diagnoseBackendConfig(env = process.env, exists = fileExis
   if (!env.TURNSTILE_SECRET_KEY?.trim()) {
     missing.push('Missing TURNSTILE_SECRET_KEY (set it in .private/backend.env or process env).');
   }
-  if (!(await exists('.private/runtime-compact.md'))) {
-    missing.push('Missing .private/runtime-compact.md (maintainer runtime prompt file).');
+  if (!(await exists('.private/spec-mikiru.md'))) {
+    missing.push('Missing .private/spec-mikiru.md (Mikiru maintainer runtime prompt file).');
+  }
+  if (!(await exists('.private/spec-marin.md'))) {
+    missing.push('Missing .private/spec-marin.md (Marin maintainer runtime prompt file).');
   }
   if (!(await exists('.private/character.webp'))) {
     missing.push('Missing .private/character.webp (run with --fixture or `npm run dev:preview` to use Cloudflare/synthetic artwork).');
   }
+  if (!(await exists('.private/marin.webp'))) {
+    missing.push('Missing .private/marin.webp (run with --fixture or `npm run dev:preview` to use local/synthetic artwork).');
+  }
   return missing;
 }
 
+const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/;
+
 /**
  * Starts the local fixture HTTP server wrapping the real Worker Fetch handler
- * plus the dev-only Cloudflare/local/fixture artwork resolver.
+ * plus the dev-only local/Cloudflare/fixture artwork resolver.
+ * Accepts any loopback Origin (127.0.0.1 / localhost on any port) in dev/fixture
+ * mode only so Vite port fallback (e.g. 5174) never breaks portrait or chat CORS.
  */
 export async function startDevFixtureServer({
   port: listenPort = port,
   origin = allowedOrigin,
-  artMode = process.env.MIKIRU_DEV_ART_SOURCE ?? 'cloudflare',
+  artMode = process.env.MIKIRU_DEV_ART_SOURCE ?? 'auto',
   artOrigin = process.env.MIKIRU_DEV_ART_ORIGIN,
   fetcher,
   log = msg => console.log(msg),
@@ -60,10 +70,10 @@ export async function startDevFixtureServer({
     ASSETS: {
       async fetch(req) {
         const pathname = new URL(req.url).pathname;
-        if (pathname === '/mikiru-sm.webp') return (await resolver.resolveCharacter('sm', req.signal)) ?? new Response(null, { status: 404 });
-        if (pathname === '/mikiru-md.webp') return (await resolver.resolveCharacter('md', req.signal)) ?? new Response(null, { status: 404 });
-        if (pathname === '/mikiru-lg.webp') return (await resolver.resolveCharacter('lg', req.signal)) ?? new Response(null, { status: 404 });
-        if (pathname === '/mikiru.webp') return (await resolver.resolveCharacter(undefined, req.signal)) ?? new Response(null, { status: 404 });
+        const charMatch = /^\/(mikiru|marin)(?:-(sm|md|lg))?\.webp$/.exec(pathname);
+        if (charMatch) {
+          return (await resolver.resolveCharacter(charMatch[2], req.signal, charMatch[1])) ?? new Response(null, { status: 404 });
+        }
         const sceneMatch = /^\/scene-([a-z0-9][a-z0-9-]{0,39})\.webp$/.exec(pathname);
         if (sceneMatch) return (await resolver.resolveScene(sceneMatch[1], req.signal)) ?? new Response(null, { status: 404 });
         return new Response(null, { status: 404 });
@@ -85,16 +95,20 @@ export async function startDevFixtureServer({
       const method = req.method ?? 'GET';
       const incoming = new URL(req.url ?? '/', `http://127.0.0.1:${listenPort}`);
 
-      // Normalize optional /api/art/mikiru-(sm|md|lg) convenience paths to /api/art/mikiru?size=...
-      const alias = /^\/api\/art\/mikiru-(sm|md|lg)$/.exec(incoming.pathname);
+      // Normalize optional /api/art/(mikiru|marin)-(sm|md|lg) convenience paths to /api/art/<id>?size=...
+      const alias = /^\/api\/art\/(mikiru|marin)-(sm|md|lg)$/.exec(incoming.pathname);
       const normalizedUrl = alias
-        ? `http://127.0.0.1:${listenPort}/api/art/mikiru?size=${alias[1]}`
+        ? `http://127.0.0.1:${listenPort}/api/art/${alias[1]}?size=${alias[2]}`
         : incoming.href;
 
       // Capture active art source header from resolver when artwork is requested.
+      // Dev/fixture mode allows any loopback Origin (e.g. 5173 or 5174) without weakening production transport.ts.
+      const incomingOrigin = headers.get('origin')?.trim() ?? '';
+      const effectiveOrigin = LOOPBACK_ORIGIN.test(incomingOrigin) ? incomingOrigin : origin;
       let artSourceHeader = null;
       const wrappedEnv = {
         ...env,
+        ALLOWED_ORIGIN: effectiveOrigin,
         ASSETS: {
           async fetch(assetReq) {
             const resp = await env.ASSETS.fetch(assetReq);

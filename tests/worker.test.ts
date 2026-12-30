@@ -118,40 +118,46 @@ test('Worker lightweight per-IP rate and concurrency guard returns 429 with Retr
   assert.equal((await worker.fetch(http('/api/chat', 'POST', request(), ipHeaders), env())).status, 200);
 });
 
-test('Worker streams sized character WebP and optional scene WebP with CORS, HEAD, 304, and no path bypass', async () => {
+test('Worker streams sized character WebP (mikiru & marin) and optional scene WebP with CORS, HEAD, 304, and no path bypass', async () => {
   const paths: string[] = [];
   const environment = env(async req => {
     const pathname = new URL(req.url).pathname;
     paths.push(pathname);
-    if (['/mikiru.webp', '/mikiru-md.webp', '/scene-backdrop.webp'].includes(pathname)) {
+    if (['/mikiru.webp', '/mikiru-md.webp', '/marin-sm.webp', '/scene-backdrop.webp'].includes(pathname)) {
       return new Response(new Uint8Array(artworkFixture), {
         headers: { 'Content-Type': 'image/webp', 'Content-Length': String(artworkFixture.length), ETag: '"test-art"' },
       });
     }
     return new Response(null, { status: 404 });
   });
-  const worker = createWorker('SYNTHETIC_CHARACTER', { provider: fixtureProvider, skipTurnstileForFixture: true });
+  const worker = createWorker({ mikiru: 'SYNTHETIC_MIKIRU', marin: 'SYNTHETIC_MARIN' }, { provider: fixtureProvider, skipTurnstileForFixture: true });
 
   const sized = await worker.fetch(http('/api/art/mikiru?size=md'), environment);
   assert.equal(sized.status, 200);
   assert.equal(sized.headers.get('access-control-allow-origin'), origin);
   assert.match(sized.headers.get('cache-control')!, /private/);
 
+  const marinThumb = await worker.fetch(http('/api/art/marin?size=sm'), environment);
+  assert.equal(marinThumb.status, 200);
+  assert.equal(marinThumb.headers.get('content-type'), 'image/webp');
+
   const scene = await worker.fetch(http('/api/art/scene/backdrop'), environment);
   assert.equal(scene.status, 200);
   assert.equal(scene.headers.get('content-type'), 'image/webp');
 
+  assert.equal((await worker.fetch(http('/api/art/unknown'), environment)).status, 404);
   assert.equal((await worker.fetch(http('/api/art/scene/missing'), environment)).status, 404);
   assert.equal((await worker.fetch(http('/api/art/scene/%2e%2e'), environment)).status, 404);
   assert.equal((await worker.fetch(http('/api/art/scene/Bad_Name'), environment)).status, 404);
   assert.equal((await worker.fetch(http('/mikiru-md.webp'), environment)).status, 404);
+  assert.equal((await worker.fetch(http('/marin-sm.webp'), environment)).status, 404);
   assert.equal((await worker.fetch(http('/scene-backdrop.webp'), environment)).status, 404);
 
   const head = await worker.fetch(http('/api/art/mikiru', 'HEAD'), environment);
   assert.equal(head.status, 200);
   assert.equal(await head.text(), '');
   assert.equal((await worker.fetch(http('/api/art/mikiru', 'GET', undefined, { 'If-None-Match': 'W/"test-art"' }), environment)).status, 304);
-  assert.deepEqual(paths, ['/mikiru-md.webp', '/scene-backdrop.webp', '/scene-missing.webp', '/mikiru.webp', '/mikiru.webp']);
+  assert.deepEqual(paths, ['/mikiru-md.webp', '/marin-sm.webp', '/scene-backdrop.webp', '/scene-missing.webp', '/mikiru.webp', '/mikiru.webp']);
 });
 
 test('Fetch boundary rejects invalid UTF-8 and streamed oversized input before inference', async () => {
@@ -184,13 +190,18 @@ test('private deployment preparation generates sized WebP derivatives + optional
   assert.equal(config.ai.binding, 'AI');
   assert.equal(config.send_metrics, false);
   const assets = (await readdir(resolve(directory, 'prepared/assets'))).sort();
-  assert.deepEqual(assets, ['mikiru-lg.webp', 'mikiru-md.webp', 'mikiru-sm.webp', 'mikiru.webp', 'scene-backdrop.webp', 'scene-rain.webp']);
-  for (const name of ['wrangler.json', 'entry.ts', 'runtime.txt']) {
+  assert.deepEqual(assets, [
+    'marin-lg.webp', 'marin-md.webp', 'marin-sm.webp', 'marin.webp',
+    'mikiru-lg.webp', 'mikiru-md.webp', 'mikiru-sm.webp', 'mikiru.webp',
+    'scene-backdrop.webp', 'scene-rain.webp',
+  ]);
+  for (const name of ['wrangler.json', 'entry.ts', 'runtime-mikiru.txt', 'runtime-marin.txt']) {
     const text = await readFile(resolve(directory, 'prepared', name), 'utf8');
     assert.equal(text.includes('synthetic-private-key'), false);
     assert.equal(text.includes('synthetic-turnstile-secret'), false);
   }
-  assert.equal(await readFile(resolve(directory, 'prepared/runtime.txt'), 'utf8'), 'SYNTHETIC_CHARACTER');
+  assert.equal(await readFile(resolve(directory, 'prepared/runtime-mikiru.txt'), 'utf8'), 'SYNTHETIC_CHARACTER');
+  assert.equal(await readFile(resolve(directory, 'prepared/runtime-marin.txt'), 'utf8'), 'SYNTHETIC_CHARACTER');
   await assert.rejects(prepareWorker({ target: 'assets/public/private-inputs' }), /OUTPUT_MUST_BE_PRIVATE/);
   await writeFile(resolve(directory, 'prepared/assets/forbidden.txt'), 'synthetic');
   await assert.rejects(prepareWorker({
@@ -214,7 +225,10 @@ test('Worker preparation requires existing WebP and never consumes or converts a
   await assert.rejects(prepareWorker({ target, runtimePath, artPath }), /PRIVATE_WEBP_REQUIRED/);
   await writeFile(resolve(directory, 'input.webp'), artworkFixture);
   await prepareWorker({ target, runtimePath, artPath });
-  assert.deepEqual((await readdir(resolve(directory, 'prepared/assets'))).sort(), ['mikiru-lg.webp', 'mikiru-md.webp', 'mikiru-sm.webp', 'mikiru.webp']);
+  assert.deepEqual((await readdir(resolve(directory, 'prepared/assets'))).sort(), [
+    'marin-lg.webp', 'marin-md.webp', 'marin-sm.webp', 'marin.webp',
+    'mikiru-lg.webp', 'mikiru-md.webp', 'mikiru-sm.webp', 'mikiru.webp',
+  ]);
 });
 
 async function linkDirectory(target: string, path: string) {

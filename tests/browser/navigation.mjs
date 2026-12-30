@@ -49,7 +49,7 @@ try {
   await page.evaluate(async () => {
     const db = await new Promise(resolve => { const r = indexedDB.open('mikiru'); r.onsuccess = () => resolve(r.result); });
     const tx = db.transaction('memory', 'readwrite');
-    tx.objectStore('memory').put({ version: 1, items: 'SYNTHETIC_CORRUPT_DATA' }, 'current');
+    tx.objectStore('memory').put({ version: 1, items: 'SYNTHETIC_CORRUPT_DATA' }, 'mikiru');
     await new Promise(resolve => { tx.oncomplete = resolve; });
     db.close();
   });
@@ -86,12 +86,41 @@ try {
   assert.equal(await animPage.locator('.chat').evaluate(el => el.style.willChange), '', 'chat will-change cleared after reversal');
   assert.equal(await animPage.getByRole('button', { name: 'Start chatting', exact: true }).evaluate(el => el === document.activeElement), true, 'Landing primary focused after reversal');
 
-  // Complete full animated Landing -> Chat transition and verify composer focus + will-change cleanup.
+  // Complete full animated Landing -> Chat transition and verify composer focus + zero post-transition blink.
   await animPage.getByRole('button', { name: 'Start chatting', exact: true }).click();
   await animPage.waitForFunction(() => !document.querySelector('#app')?.classList.contains('is-transitioning') && !document.querySelector('.chat')?.hidden);
+  const chatPostOpacities = await animPage.evaluate(async () => {
+    const samples = [];
+    for (let i = 0; i < 10; i++) {
+      samples.push(parseFloat(getComputedStyle(document.querySelector('.chat-header')).opacity));
+      await new Promise(r => requestAnimationFrame(r));
+    }
+    return samples;
+  });
+  assert.ok(chatPostOpacities.every(v => v >= 0.99), `Chat header must not blink after transition: ${chatPostOpacities}`);
   assert.equal(await animPage.locator('.landing').isVisible(), false);
   assert.equal(await animPage.locator('.chat').evaluate(el => el.style.willChange), '', 'will-change cleared after completion');
   assert.equal(await animPage.getByRole('textbox', { name: 'Message' }).evaluate(el => el === document.activeElement), true, 'composer focused after animated Landing -> Chat');
+
+  // Complete animated Chat -> Landing transition and assert zero post-transition blink on title/buttons.
+  await animPage.getByRole('button', { name: 'Mikiru Home' }).click();
+  await animPage.waitForFunction(() => !document.querySelector('#app')?.classList.contains('is-transitioning') && !document.querySelector('.landing')?.hidden);
+  const landingPostOpacities = await animPage.evaluate(async () => {
+    const samples = [];
+    for (let i = 0; i < 10; i++) {
+      samples.push({
+        intro: parseFloat(getComputedStyle(document.querySelector('.intro')).opacity),
+        title: parseFloat(getComputedStyle(document.querySelector('.landing-title')).opacity),
+        btn: parseFloat(getComputedStyle(document.querySelector('.landing-actions .primary')).opacity),
+      });
+      await new Promise(r => requestAnimationFrame(r));
+    }
+    return samples;
+  });
+  assert.ok(
+    landingPostOpacities.every(s => s.intro >= 0.99 && s.title >= 0.99 && s.btn >= 0.99),
+    `Landing title/buttons must not blink after transition: ${JSON.stringify(landingPostOpacities)}`,
+  );
   assert.deepEqual(animErrors, []);
   await animContext.close();
 

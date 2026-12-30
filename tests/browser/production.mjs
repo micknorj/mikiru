@@ -89,7 +89,7 @@ try {
     }
     if (url.origin !== apiOrigin) return route.abort();
     const headers = { ...fixtureHeaders, 'Content-Type': 'application/json' };
-    if (url.pathname === '/api/art/mikiru') return route.fulfill({ status: 200, headers: { ...headers, 'Content-Type': 'image/webp' }, body: art });
+    if (url.pathname === '/api/art/mikiru' || url.pathname === '/api/art/marin') return route.fulfill({ status: 200, headers: { ...headers, 'Content-Type': 'image/webp' }, body: art });
     if (url.pathname.startsWith('/api/art/scene/')) return route.fulfill({ status: 404, headers });
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: { ...headers, 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'content-type, x-turnstile-token' } });
     assert.equal(url.pathname, '/api/chat');
@@ -112,7 +112,7 @@ try {
     });
   });
 
-  await page.goto(base);
+  await page.goto(`${base}?sandbox=1`);
   const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
   if (turnstileKey) {
     assert.match(csp ?? '', /script-src 'self' https:\/\/challenges\.cloudflare\.com/);
@@ -120,7 +120,7 @@ try {
     assert.match(csp ?? '', /connect-src [^;]*https:\/\/challenges\.cloudflare\.com/);
   }
   await page.waitForFunction(() => document.querySelector('.portrait')?.naturalWidth === 64);
-  assert.equal(await page.locator('.mikiru-prototype-picker').count(), 0, 'no dev sandbox in dist/frontend');
+  assert.equal(await page.locator('.mikiru-prototype-picker, .marin-palette-sandbox, .mikiru-sandbox-deck').count(), 0, 'no dev sandbox in dist/frontend even with ?sandbox=1');
 
   await page.getByRole('button', { name: 'Start chatting' }).click();
   assert.equal(await page.locator('.pre-send-disclosure').count(), 0, 'no inline chat disclaimer');
@@ -150,12 +150,19 @@ try {
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
 
-  // Left-of-Send options menu works in production build.
+  // Left-of-Send options menu supports Switch Character and Reset in production build.
   await page.getByRole('button', { name: 'Chat options' }).click();
-  await page.getByRole('menuitem', { name: 'Reset Mikiru…' }).click();
+  await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+  await page.locator('button[data-character-choice="marin"]').click();
+  await page.waitForFunction(() => document.documentElement.dataset.character === 'marin');
+  await page.getByRole('button', { name: 'Chat options' }).click();
+  await page.getByRole('menuitem', { name: 'Reset Marin…' }).click();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  assert.equal(await page.locator('.mikiru-message').count(), turnstileKey ? 2 : 1);
+  await page.getByRole('button', { name: 'Chat options' }).click();
+  await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+  await page.locator('button[data-character-choice="mikiru"]').click();
+  await page.waitForFunction(n => document.documentElement.dataset.character === 'mikiru' && document.querySelectorAll('.mikiru-message').length === n, turnstileKey ? 2 : 1);
 
   violations.push(...await page.evaluate(() => window.__violations ?? []));
   assert.deepEqual(violations, []);

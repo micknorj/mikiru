@@ -13,15 +13,30 @@ const bannedCommon = [
 // Dev-only / retired prototype modules must never ship in dist/frontend.
 const bannedFrontendOnly = [
   'mikiru-prototype-picker',
+  'marin-palette-sandbox',
+  'mikiru-sandbox-deck',
   'Visual Sandbox',
+  'Edge-Circle Glow Sandbox',
   'Background Sandbox',
+  'Marin Palette Sandbox',
+  'mountSandboxDeck',
+  'prototypes/sandbox',
+  '02-mesh-halo-eddies',
+  '03-petal-wave-coronas',
+  '04-liquid-eclipse-arcs',
+  '05-prism-tide-pools',
+  '06-silk-vortex-corners',
+  '07-neon-mist-ripples',
+  '08-twilight-lens-waves',
+  '09-nebula-ring-swells',
+  '10-velvet-orbit-lobes',
   'ambience-canvas',
   'skipTurnstileForFixture',
 ];
 
 // Optional maintainer inputs improve local scanning; CI/public builds need none of them.
 const privateFragments = [];
-for (const path of ['.private/runtime-full.md', '.private/runtime-compact.md', '.private/character-spec.md', '.private/lore-supplement.md']) {
+for (const path of ['.private/spec-mikiru.md', '.private/spec-marin.md', '.private/runtime-full.md', '.private/runtime-compact.md', '.private/character-spec.md', '.private/lore-supplement.md']) {
   try {
     privateFragments.push(...(await readFile(path, 'utf8')).split(/\r?\n/).map(s => s.trim()).filter(s => s.length >= 100));
   } catch (error) {

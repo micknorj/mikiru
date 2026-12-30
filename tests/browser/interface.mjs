@@ -44,7 +44,7 @@ try {
       assert.notEqual(landingAudit.secondaryBg, 'rgba(0, 0, 0, 0)', `${width}x${height} mobile About button has dark backing`);
     }
 
-    // Verify About uses shared ../design/src/base.css properties only (no h3 subheadings, no .about-dialog override).
+    // Verify About uses shared ../design/src/base.css properties only (no visible heading, aria-label="About").
     await page.getByRole('button', { name: 'About', exact: true }).click();
     const aboutCheck = await page.evaluate(() => {
       const dialog = document.querySelector('dialog.about');
@@ -56,7 +56,8 @@ try {
       return {
         hasSharedClass: !!dialog && !!copy && !!close,
         hasCustomOverrideClass: dialog?.classList.contains('about-dialog') ?? true,
-        headingCount: copy?.querySelectorAll('h2').length ?? 0,
+        ariaLabel: dialog?.getAttribute('aria-label') ?? '',
+        headingCount: copy?.querySelectorAll('h2').length ?? -1,
         subheadingCount: copy?.querySelectorAll('h3').length ?? -1,
         paragraphCount: copy?.querySelectorAll('p').length ?? 0,
         fontSize: style ? parseFloat(style.fontSize) : 0,
@@ -68,13 +69,15 @@ try {
     });
     assert.equal(aboutCheck.hasSharedClass, true, 'About adopts shared base.css dialog.about');
     assert.equal(aboutCheck.hasCustomOverrideClass, false, 'About has zero custom .about-dialog override class');
-    assert.equal(aboutCheck.headingCount, 1, 'About has single h2 heading');
+    assert.equal(aboutCheck.ariaLabel, 'About', 'About dialog has accessible aria-label');
+    assert.equal(aboutCheck.headingCount, 0, 'About opens cleanly without visible "About Mikiru" heading');
     assert.equal(aboutCheck.subheadingCount, 0, 'About has no cramped bold h3 subheadings');
     assert.equal(aboutCheck.paragraphCount, 4, 'About has 3 concise paragraphs + credit line');
     assert.equal(aboutCheck.fontSize, 14, 'About matches base.css var(--small) 14px');
     assert.equal(aboutCheck.textAlign, 'left', 'About is left-aligned per base.css');
     assert.equal(aboutCheck.backdropBg, 'rgba(0, 0, 0, 0.8)', 'About backdrop uses exact base.css rgb(0 0 0 / 80%)');
     assert.equal(aboutCheck.anyMonoInsideAbout, false, 'monospace is strictly on Mikiru wordmark, never inside About');
+    assert.doesNotMatch(aboutCheck.text, /About Mikiru/);
     assert.match(aboutCheck.text, /Groq/);
     assert.match(aboutCheck.text, /Cloudflare Workers AI/);
     assert.match(aboutCheck.text, /Cloudflare Turnstile/);
@@ -90,27 +93,79 @@ try {
     await page.getByRole('button', { name: 'Send', exact: true }).click();
     await page.getByText('[Local fixture] The technical chat flow is working.', { exact: true }).waitFor();
 
-    // Open options menu briefly to audit shared-design flat elevated surface & nested corners.
+    // Open options menu briefly to audit flat borderless elevated surface, nested corners & subtle divider above Reset.
     await page.getByRole('button', { name: 'Chat options' }).click();
     const menuAudit = await page.evaluate(() => {
       const menu = document.querySelector('.options-menu');
       const item = document.querySelector('.options-item');
+      const divider = document.querySelector('.options-divider');
       const ms = getComputedStyle(menu);
       const is = getComputedStyle(item);
+      const ds = divider ? getComputedStyle(divider) : null;
       return {
         boxShadow: ms.boxShadow,
+        borderWidth: ms.borderTopWidth,
         menuRadius: parseFloat(ms.borderTopLeftRadius),
         itemRadius: parseFloat(is.borderTopLeftRadius),
         itemMinHeight: parseFloat(is.minHeight),
         itemFontSize: parseFloat(is.fontSize),
+        hasDivider: !!divider && divider.getAttribute('role') === 'separator',
+        dividerHeight: ds ? parseFloat(ds.height) : 0,
       };
     });
     assert.equal(menuAudit.boxShadow, 'none', 'options menu uses flat shared-design surface without shadow bloat');
+    assert.equal(menuAudit.borderWidth, '0px', 'options menu has zero decorative outer border');
     assert.equal(menuAudit.menuRadius, 20, 'options menu outer radius = var(--radius) + var(--space-2)');
     assert.equal(menuAudit.itemRadius, 12, 'options menu item radius = var(--radius)');
     assert.ok(menuAudit.itemMinHeight >= 44, 'options menu item has >= 44px touch target');
     assert.equal(menuAudit.itemFontSize, 14, 'options menu item uses base.css var(--small) 14px');
+    assert.equal(menuAudit.hasDivider, true, 'options menu renders subtle hairline divider above Reset');
+    assert.equal(menuAudit.dividerHeight, 1, 'options divider is a crisp 1px hairline');
+
+    // Open promoted Editorial Split Sheet Switch Character dialog and verify full-bleed portrait cards, 2-line descriptions & zero Active badge.
+    await page.getByRole('menuitem', { name: 'Switch Character' }).click();
+    await page.locator('dialog.character-dialog[open]').waitFor();
+    const switcherAudit = await page.evaluate(() => {
+      const dialog = document.querySelector('dialog.character-dialog');
+      const cards = [...dialog.querySelectorAll('.character-card')];
+      const firstCard = cards[0];
+      const firstArt = firstCard?.querySelector('.character-card-art');
+      const cardRect = firstCard?.getBoundingClientRect();
+      const artRect = firstArt?.getBoundingClientRect();
+      const names = cards.map(c => c.querySelector('.character-card-name').getBoundingClientRect());
+      const descs = cards.map(c => {
+        const el = c.querySelector('.character-card-desc');
+        const r = el.getBoundingClientRect();
+        const lh = parseFloat(getComputedStyle(el).lineHeight);
+        return { height: r.height, lines: r.height / lh };
+      });
+      return {
+        cardCount: cards.length,
+        badgeCount: dialog.querySelectorAll('.character-card-badge').length,
+        hasActiveText: /\bActive\b/.test(dialog.textContent ?? ''),
+        cardBorderWidth: firstCard ? getComputedStyle(firstCard).borderTopWidth : '',
+        cardScrimBg: firstCard ? getComputedStyle(firstCard, '::after').backgroundImage : '',
+        artObjectFit: firstArt ? getComputedStyle(firstArt).objectFit : '',
+        artFullBleed: !!cardRect && !!artRect && Math.abs(cardRect.width - artRect.width) <= 2 && Math.abs(cardRect.height - artRect.height) <= 2,
+        titleBaselineDelta: names.length === 2 ? Math.abs(names[0].top - names[1].top) : 0,
+        descLines: descs.map(d => d.lines),
+      };
+    });
+    assert.equal(switcherAudit.cardCount, 2, 'switcher shows Mikiru & Marin cards');
+    assert.equal(switcherAudit.badgeCount, 0, 'zero badge element on switcher cards');
+    assert.equal(switcherAudit.hasActiveText, false, 'zero visible "Active" badge text');
+    assert.equal(switcherAudit.cardBorderWidth, '0px', 'switcher cards have zero decorative borders');
+    assert.match(switcherAudit.cardScrimBg, /linear-gradient/, 'switcher cards have smooth dark fade scrim');
+    assert.equal(switcherAudit.artObjectFit, 'cover', 'switcher portraits use edge-to-edge cover framing');
+    assert.equal(switcherAudit.artFullBleed, true, 'switcher portrait fills 100% of card');
+    if (width >= 1024) {
+      assert.ok(switcherAudit.titleBaselineDelta <= 1.5, `${width}x${height} switcher card titles sit on same baseline (delta=${switcherAudit.titleBaselineDelta.toFixed(2)})`);
+      for (const lines of switcherAudit.descLines) {
+        assert.ok(lines <= 2.25, `${width}x${height} switcher card description fits cleanly in 2 lines (${lines.toFixed(2)})`);
+      }
+    }
     await page.keyboard.press('Escape');
+    await page.locator('dialog.character-dialog').waitFor({ state: 'hidden' });
 
     // Focus composer to check smooth focus hairline fade (zero ::after expanding bar, zero glow).
     await page.getByRole('textbox', { name: 'Message' }).focus();

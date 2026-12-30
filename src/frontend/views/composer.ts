@@ -9,9 +9,11 @@ export type Composer = {
   focus(): void;
   resize(): void;
   refreshOptions(): void;
+  openMenu(): void;
   closeMenu(): void;
   dispose(): void;
   update(options: {
+    characterName: string;
     disabled: boolean;
     canSend: boolean;
     inFlight: boolean;
@@ -27,6 +29,7 @@ export function createComposer(
   settings: Settings,
   handlers: {
     onSubmit: (text: string) => void;
+    onSwitchCharacter: () => void;
     onResetCommand: () => void;
     onStop: () => void;
     onDraftChange: (text: string) => void;
@@ -47,7 +50,7 @@ export function createComposer(
   input.setAttribute('aria-label', 'Message');
   input.setAttribute('aria-describedby', status.id);
 
-  // Left-of-Send options menu (Scene Detail toggle + separated Reset Mikiru trigger)
+  // Left-of-Send flat hue-matched options menu (Scene Detail + Switch Character | subtle divider | Reset)
   const actions = node('div', 'composer-actions');
   const optionsAnchor = node('div', 'options-anchor');
 
@@ -73,13 +76,19 @@ export function createComposer(
   sceneItem.setAttribute('role', 'menuitemcheckbox');
   sceneItem.setAttribute('aria-checked', String(settings.descriptions));
   const sceneLabel = node('span', 'options-label', 'Scene Detail');
-  const sceneSwitchVisual = node('span', 'options-switch-pill');
-  sceneSwitchVisual.setAttribute('aria-hidden', 'true');
-  sceneItem.append(sceneLabel, sceneSwitchVisual);
+  const sceneBox = node('span', 'options-checkbox');
+  sceneBox.setAttribute('aria-hidden', 'true');
+  sceneBox.append(svgIcon('options-checkbox-tick', '0 0 24 24', [
+    ['path', { d: 'M5 12.5 9.8 17.2 19 7.8' }],
+  ]));
+  sceneItem.append(sceneLabel, sceneBox);
 
   const sceneStatus = node('p', 'options-status');
   sceneStatus.setAttribute('role', 'status');
   sceneStatus.hidden = true;
+
+  const switchItem = button('options-item', 'Switch Character');
+  switchItem.setAttribute('role', 'menuitem');
 
   const divider = node('div', 'options-divider');
   divider.setAttribute('role', 'separator');
@@ -87,7 +96,7 @@ export function createComposer(
   const resetItem = button('options-item options-danger', 'Reset Mikiru…');
   resetItem.setAttribute('role', 'menuitem');
 
-  optionsMenu.append(sceneItem, sceneStatus, divider, resetItem);
+  optionsMenu.append(sceneItem, sceneStatus, switchItem, divider, resetItem);
   optionsAnchor.append(optionsButton, optionsMenu);
 
   const sendButton = node('button', 'send-button');
@@ -113,7 +122,7 @@ export function createComposer(
   element.append(status, form);
 
   let canSendCurrent = false;
-  const menuItems = [sceneItem, resetItem];
+  const menuItems = [sceneItem, switchItem, resetItem];
 
   const refreshOptions = () => {
     const enabled = settings.descriptions;
@@ -150,7 +159,8 @@ export function createComposer(
     }
   };
 
-  sceneItem.onclick = () => {
+  sceneItem.onclick = event => {
+    event.stopPropagation();
     const next = !settings.descriptions;
     const saved = settings.setDescriptions(next);
     refreshOptions();
@@ -163,7 +173,14 @@ export function createComposer(
     }
   };
 
-  resetItem.onclick = () => {
+  switchItem.onclick = event => {
+    event.stopPropagation();
+    closeMenu(false);
+    handlers.onSwitchCharacter();
+  };
+
+  resetItem.onclick = event => {
+    event.stopPropagation();
     closeMenu(false);
     handlers.onResetCommand();
   };
@@ -262,14 +279,16 @@ export function createComposer(
     },
     resize,
     refreshOptions,
+    openMenu,
     closeMenu: () => closeMenu(false),
     dispose() {
       document.removeEventListener('pointerdown', onDocumentPointerDown);
     },
-    update({ disabled, canSend, inFlight, statusText }) {
+    update({ characterName, disabled, canSend, inFlight, statusText }) {
       canSendCurrent = canSend;
       input.disabled = disabled;
       optionsButton.disabled = disabled;
+      resetItem.textContent = `Reset ${characterName}…`;
       if (disabled) closeMenu(false);
 
       const text = input.value;

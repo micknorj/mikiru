@@ -315,3 +315,60 @@ test('stale controller response preserves another tab commit and retry selects i
   assert.equal((await storage.read()).turns.length, 2);
   storage.close();
 });
+
+test('switching characters isolates transcripts, drafts, sleep pokes, resets, and aborts in-flight requests cleanly', async () => {
+  let releaseSlow!: () => void;
+  let enteredSlow!: () => void;
+  const slowGate = new Promise<void>(r => { releaseSlow = r; });
+  const slowStarted = new Promise<void>(r => { enteredSlow = r; });
+  let slowMode = false;
+  const sentCharacters: Array<string | undefined> = [];
+
+  const { storage, controller } = setup({
+    compact,
+    chat: async (r, signal) => {
+      sentCharacters.push(r.characterId);
+      if (slowMode) {
+        enteredSlow();
+        await slowGate;
+        signal.throwIfAborted();
+      }
+      return { ...response(r), reply: `Reply from ${r.characterId}` };
+    },
+  });
+
+  await controller.initialize('mikiru');
+  await controller.send('Hello Mikiru');
+  assert.equal(controller.state?.turns.length, 1);
+  assert.equal(controller.state?.turns[0]?.assistant.text, 'Reply from mikiru');
+
+  // Switch to Marin while saving a Mikiru draft.
+  await controller.switchCharacter('marin', 'Mikiru unfinished draft');
+  assert.equal(controller.characterId, 'marin');
+  assert.equal(controller.state?.turns.length, 0);
+  assert.equal(controller.getDraft('mikiru'), 'Mikiru unfinished draft');
+
+  await controller.send('Hey Marin!');
+  assert.equal(controller.state?.turns.length, 1);
+  assert.equal(controller.state?.turns[0]?.assistant.text, 'Reply from marin');
+  assert.deepEqual(sentCharacters, ['mikiru', 'marin']);
+
+  // Resetting Marin clears ONLY Marin and leaves Mikiru untouched.
+  await controller.reset();
+  assert.equal(controller.state?.turns.length, 0);
+  await controller.switchCharacter('mikiru');
+  assert.equal(controller.state?.turns.length, 1);
+  assert.equal(controller.getDraft('mikiru'), 'Mikiru unfinished draft');
+
+  // Mid-flight switch aborts Mikiru's request and never contaminates Marin's transcript.
+  slowMode = true;
+  const inFlight = controller.send('Slow message for Mikiru');
+  await slowStarted;
+  await controller.switchCharacter('marin');
+  releaseSlow();
+  await inFlight;
+  assert.equal(controller.characterId, 'marin');
+  assert.equal(controller.state?.turns.length, 0, 'aborted Mikiru reply never lands in Marin transcript');
+  assert.equal(controller.getDraft('mikiru'), 'Slow message for Mikiru');
+  storage.close();
+});

@@ -1,8 +1,9 @@
+import type { CharacterProfile } from '../../shared/characters.ts';
 import { button, node } from './dom.ts';
 
 type ResetModal = {
   dialog: HTMLDialogElement;
-  open(): void;
+  open(character: CharacterProfile): void;
   dispose(): void;
 };
 
@@ -12,11 +13,7 @@ export function createResetModal(handlers: { onConfirm: () => void; onClose: () 
   title.id = 'reset-title';
   dialog.setAttribute('aria-labelledby', title.id);
 
-  const copy = node(
-    'p',
-    '',
-    "This clears your local chat history, Mikiru's working memory, and your progress stored in this browser. Your Scene Detail setting stays saved, and messages already processed upstream cannot be erased locally. This can't be undone.",
-  );
+  const copy = node('p', '');
   copy.id = 'reset-copy';
   dialog.setAttribute('aria-describedby', copy.id);
 
@@ -64,8 +61,11 @@ export function createResetModal(handlers: { onConfirm: () => void; onClose: () 
 
   return {
     dialog,
-    open() {
+    open(character) {
       if (dialog.open) return;
+      title.textContent = `Reset ${character.displayName}?`;
+      copy.textContent =
+        `This clears your local chat history, ${character.displayName}'s working memory, and your progress with ${character.displayName} stored in this browser. Other characters and your Scene Detail setting stay saved, and messages already processed upstream cannot be erased locally. This can't be undone.`;
       dialog.showModal();
       cancelButton.focus({ preventScroll: true });
     },
