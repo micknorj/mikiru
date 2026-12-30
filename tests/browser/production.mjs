@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE ?? 'playwright');
 const root = resolve(process.env.MIKIRU_PRODUCTION_DIR ?? 'dist/frontend');
 const mount = '/mikiru/';
-const apiOrigin = 'https://api.mikiru.invalid';
+const apiOrigin = process.env.VITE_API_BASE_URL ? new URL(process.env.VITE_API_BASE_URL).origin : 'https://api.mikiru.invalid';
 const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css' };
 
 const server = createServer(async (req, res) => {

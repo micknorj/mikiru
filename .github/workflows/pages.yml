@@ -53,6 +53,38 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci --ignore-scripts
+      - name: Verify configured Worker origin, CORS, artwork, and Turnstile header support
+        run: |
+          node --input-type=module -e '
+            const raw = (process.env.VITE_API_BASE_URL || "").trim();
+            if (!raw) throw new Error("VITE_API_BASE_URL is empty. Set GitHub variable MIKIRU_API_BASE_URL to your live Worker HTTPS URL.");
+            const base = new URL(raw.endsWith("/") ? raw : `${raw}/`);
+            if (base.protocol !== "https:") throw new Error(`VITE_API_BASE_URL must use HTTPS, got ${base.origin}`);
+            const origin = "https://micknorj.github.io";
+            console.log(`Preflight checking Worker origin: ${base.origin}`);
+
+            const preflight = await fetch(new URL("api/chat", base), {
+              method: "OPTIONS",
+              headers: {
+                Origin: origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type, x-turnstile-token",
+              },
+            });
+            if (preflight.status !== 204 || preflight.headers.get("access-control-allow-origin") !== origin) {
+              throw new Error(`Worker CORS preflight failed at ${base.origin}/api/chat (status ${preflight.status}, acao=${preflight.headers.get("access-control-allow-origin")}).`);
+            }
+            const allowHeaders = (preflight.headers.get("access-control-allow-headers") || "").toLowerCase();
+            if ((process.env.VITE_TURNSTILE_SITE_KEY || "").trim() && !allowHeaders.includes("x-turnstile-token")) {
+              throw new Error(`MIKIRU_TURNSTILE_SITE_KEY is set, but ${base.origin} does not allow x-turnstile-token in CORS preflight. Redeploy the v0.2.0 Worker first.`);
+            }
+
+            const art = await fetch(new URL("api/art/mikiru", base), { method: "HEAD", headers: { Origin: origin } });
+            if (art.status !== 200 || !(art.headers.get("content-type") || "").startsWith("image/webp")) {
+              throw new Error(`Worker artwork check failed at ${base.origin}/api/art/mikiru (status ${art.status}, content-type=${art.headers.get("content-type")}).`);
+            }
+            console.log(`Worker preflight passed for ${base.origin} (Turnstile frontend=${Boolean((process.env.VITE_TURNSTILE_SITE_KEY || "").trim())}).`);
+          '
       - run: npm run build
       - uses: actions/upload-pages-artifact@v5
         with:

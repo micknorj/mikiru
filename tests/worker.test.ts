@@ -249,6 +249,11 @@ test('active runtime/configuration contains no AWS dependencies, R2, KV, ZDR cla
     const text = await readFile(path, 'utf8');
     assert.doesNotMatch(text, /r2_buckets|\bR2\b|kv_namespaces|MIKIRU_ZDR_CONFIRMED|aws-sdk|wrangler deploy/i);
   }
+  const pagesWorkflow = await readFile('.github/workflows/pages.yml', 'utf8');
+  assert.match(pagesWorkflow, /if:\s*github\.event_name\s*==\s*'workflow_dispatch'/);
+  assert.match(pagesWorkflow, /api\/chat/);
+  assert.match(pagesWorkflow, /api\/art\/mikiru/);
+  assert.match(pagesWorkflow, /x-turnstile-token/);
   const backendFiles = await readdir('src/backend');
   assert.equal(backendFiles.some(name => /aws|lambda|local-content|local-server/i.test(name)), false);
 });
