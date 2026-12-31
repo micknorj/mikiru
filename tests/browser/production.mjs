@@ -14,20 +14,32 @@ const turnstileKey = (process.env.VITE_TURNSTILE_SITE_KEY ?? '').trim();
 const turnstileOrigin = 'https://challenges.cloudflare.com';
 const mime = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css' };
 
-const server = createServer(async (req, res) => {
+// Build a static allowlist of dist/frontend assets once at startup (request data never enters fs APIs).
+const assets = new Map();
+async function indexDir(dir, prefix = mount) {
+  for (const item of await readdir(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, item.name);
+    const routePath = `${prefix}${item.name}`;
+    if (item.isDirectory()) {
+      await indexDir(fullPath, `${routePath}/`);
+    } else if (item.isFile()) {
+      assets.set(routePath, {
+        body: await readFile(fullPath),
+        contentType: mime[extname(item.name)] ?? 'application/octet-stream',
+      });
+    }
+  }
+}
+await indexDir(root);
+const indexAsset = assets.get(`${mount}index.html`);
+if (indexAsset) assets.set(mount, indexAsset);
+
+const server = createServer((req, res) => {
   try {
     const pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
-    if (!pathname.startsWith(mount)) return res.writeHead(404).end();
-    const parts = (pathname.slice(mount.length) || 'index.html').split('/');
-    let file = root;
-    for (const part of parts) {
-      if (!part || part === '.' || part === '..' || part.includes('\\') || !(await readdir(file)).includes(part)) {
-        return res.writeHead(404).end();
-      }
-      file = join(file, part);
-    }
-    const body = await readFile(file);
-    res.writeHead(200, { 'Content-Type': mime[extname(file)] ?? 'application/octet-stream' }).end(body);
+    const asset = assets.get(pathname);
+    if (!asset) return res.writeHead(404).end();
+    res.writeHead(200, { 'Content-Type': asset.contentType }).end(asset.body);
   } catch {
     res.writeHead(404).end();
   }
